@@ -1,0 +1,8 @@
+{
+  "name": "Remix Bodega Rápida",
+  "description": "Sistema PWA 100% offline para administrar un mercado en Cuba con venta rápida multimoneda (CUP, USD, EUR, MLC), control por PIN, inventario y respaldos locales.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

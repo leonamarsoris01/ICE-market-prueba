@@ -1,0 +1,649 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import {
+  AlertTriangle,
+  Boxes,
+  ClipboardList,
+  Lock,
+  Moon,
+  ReceiptText,
+  RefreshCw,
+  Settings,
+  ShoppingCart,
+  Sun,
+  Wallet,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AjustesRespaldoView } from './components/AjustesRespaldoView';
+import { CajaView } from './components/CajaView';
+import { HistorialVentasView } from './components/HistorialVentasView';
+import { InventarioView } from './components/InventarioView';
+import { PinLockScreen } from './components/PinLockScreen';
+import { PreciosVendedorView } from './components/PreciosVendedorView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { VentaRapidaView } from './components/VentaRapidaView';
+import {
+  cargarHistorialCambios,
+  suscribirAvisoHistorial,
+} from './db/historialDb';
+import {
+  actualizarTasasAutomaticas,
+  cargarEstadoCompleto,
+  type SnapshotEstadoApp,
+} from './db/indexedDb';
+import { useOnlineStatus } from './hooks/usePWA';
+import { calcularLotesPorProducto, calcularStockPorProducto } from './lib/calculos';
+import { obtenerFechaHoraLocal } from './lib/dinero';
+import {
+  consultarTasasWorker,
+  esTasaViejaOSinFecha,
+  limpiarTokenEltoqueLegacy,
+  obtenerTextoUltimaFechaTasas,
+  puedeConsultarTasasAutomaticamente,
+  registrarConsultaAutoMs,
+} from './lib/eltoque';
+import { borrarSesionServidor, suscribirSesionExpirada } from './lib/servidor';
+import type { CambioHistorial, UsuarioSesion } from './types/modelo';
+
+type PestanaDueno = 'VENDER' | 'VENTAS' | 'STOCK' | 'CAJA' | 'AJUSTES';
+type PestanaVendedor = 'VENDER' | 'PRECIOS';
+
+export default function App() {
+  const [estado, setEstado] = useState<SnapshotEstadoApp | null>(null);
+  const [cargando, setCargando] = useState(true);
+  const [errorCarga, setErrorCarga] = useState<string | null>(null);
+  const [usuario, setUsuario] = useState<UsuarioSesion | null>(null);
+  const [tabDueno, setTabDueno] = useState<PestanaDueno>('VENDER');
+  const [tabVendedor, setTabVendedor] = useState<PestanaVendedor>('VENDER');
+  const [temaOscuro, setTemaOscuro] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('bodega_tema_oscuro') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const [ahoraMs, setAhoraMs] = useState<number>(() => Date.now());
+  const [actualizandoTasas, setActualizandoTasas] = useState(false);
+  const [avisoTasa, setAvisoTasa] = useState<{ tipo: 'ok' | 'aviso'; texto: string } | null>(null);
+  const [avisoHistorial, setAvisoHistorial] = useState<string | null>(null);
+  const [historialCambios, setHistorialCambios] = useState<CambioHistorial[]>([]);
+  const [enfocarManualNonce, setEnfocarManualNonce] = useState(0);
+  const [avisoSoloDuenoManual, setAvisoSoloDuenoManual] = useState(false);
+  const [avisoSesion, setAvisoSesion] = useState<string | null>(null);
+  const [avisoLoginExterno, setAvisoLoginExterno] = useState<string | null>(null);
+
+  const estadoRef = useRef<SnapshotEstadoApp | null>(null);
+  estadoRef.current = estado;
+  const usuarioRef = useRef<UsuarioSesion | null>(null);
+  usuarioRef.current = usuario;
+  const actualizandoRef = useRef(false);
+  const autoInicioHechoRef = useRef(false);
+
+  const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    limpiarTokenEltoqueLegacy();
+    const unsubHistorial = suscribirAvisoHistorial((msg) => setAvisoHistorial(msg));
+    const unsubSesion = suscribirSesionExpirada((msg) => {
+      setUsuario(null);
+      setAvisoSesion(null);
+      setAvisoLoginExterno(msg);
+    });
+    return () => {
+      unsubHistorial();
+      unsubSesion();
+    };
+  }, []);
+
+  useEffect(() => {
+    const recalcular = () => setAhoraMs(Date.now());
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        recalcular();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', recalcular);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', recalcular);
+    };
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (temaOscuro) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem('bodega_tema_oscuro', temaOscuro ? '1' : '0');
+    } catch {
+      // Ignorar si almacenamiento restringido
+    }
+  }, [temaOscuro]);
+
+  const cerrarSesion = useCallback(() => {
+    borrarSesionServidor();
+    setAvisoSesion(null);
+    setUsuario(null);
+  }, []);
+
+  const refrescarEstado = useCallback(async () => {
+    try {
+      const [snap, hist] = await Promise.all([
+        cargarEstadoCompleto(),
+        cargarHistorialCambios().catch(() => [] as CambioHistorial[]),
+      ]);
+      setEstado(snap);
+      setHistorialCambios(hist);
+      setAhoraMs(Date.now());
+      setErrorCarga(null);
+    } catch (err) {
+      setErrorCarga(err instanceof Error ? err.message : 'Error al abrir la base de datos local.');
+    } finally {
+      setCargando(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refrescarEstado();
+  }, [refrescarEstado]);
+
+  const ejecutarActualizacionTasas = useCallback(
+    async (esAutomatica: boolean) => {
+      if (actualizandoRef.current) return;
+      if (esAutomatica) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+        if (!puedeConsultarTasasAutomaticamente()) return;
+      }
+
+      actualizandoRef.current = true;
+      setActualizandoTasas(true);
+      registrarConsultaAutoMs();
+
+      try {
+        const res = await consultarTasasWorker();
+        if (res.ok) {
+          await actualizarTasasAutomaticas({
+            tasas: res.tasas,
+            actualizadoEnIso: res.actualizadoEnIso,
+            usuario: usuarioRef.current,
+          });
+          await refrescarEstado();
+          setAhoraMs(Date.now());
+          setAvisoTasa({ tipo: 'ok', texto: 'Tasa actualizada desde elTOQUE' });
+        } else {
+          const fechaTexto = obtenerTextoUltimaFechaTasas(estadoRef.current?.configuracion);
+          setAvisoTasa({
+            tipo: 'aviso',
+            texto: `No se pudo actualizar la tasa. Usando la última guardada (${fechaTexto})`,
+          });
+        }
+      } catch {
+        const fechaTexto = obtenerTextoUltimaFechaTasas(estadoRef.current?.configuracion);
+        setAvisoTasa({
+          tipo: 'aviso',
+          texto: `No se pudo actualizar la tasa. Usando la última guardada (${fechaTexto})`,
+        });
+      } finally {
+        actualizandoRef.current = false;
+        setActualizandoTasas(false);
+      }
+    },
+    [refrescarEstado]
+  );
+
+  useEffect(() => {
+    if (!cargando && estado && !autoInicioHechoRef.current) {
+      autoInicioHechoRef.current = true;
+      void ejecutarActualizacionTasas(true);
+    }
+  }, [cargando, estado, ejecutarActualizacionTasas]);
+
+  const alertaTasaVieja = useMemo(() => {
+    if (!estado) return false;
+    return esTasaViejaOSinFecha(estado.configuracion, ahoraMs);
+  }, [estado, ahoraMs]);
+
+  const alertaRespaldo24h = useMemo(() => {
+    if (!estado) return false;
+    const ultimo = estado.configuracion.ultimo_respaldo_en;
+    if (!ultimo) {
+      return estado.ventas.length > 0;
+    }
+    const ms = Date.now() - Date.parse(ultimo);
+    return Number.isFinite(ms) && ms > 24 * 60 * 60 * 1000;
+  }, [estado]);
+
+  const totalAlertasStock = useMemo(() => {
+    if (!estado) return 0;
+    const { fecha: hoy } = obtenerFechaHoraLocal();
+    const stockMapa = calcularStockPorProducto(estado.movimientosInventario);
+    const lotesMapa = calcularLotesPorProducto(
+      estado.movimientosInventario,
+      estado.configuracion.dias_alerta_vencimiento,
+      hoy
+    );
+    let count = 0;
+    for (const p of estado.productos) {
+      if (!p.activo) continue;
+      const stock = stockMapa.get(p.id) ?? 0;
+      if (stock <= p.stock_minimo_milesimas) count++;
+      const lotes = lotesMapa.get(p.id) ?? [];
+      for (const l of lotes) {
+        if (l.estado_vencimiento === 'VENCIDO' || l.estado_vencimiento === 'POR_VENCER') {
+          count++;
+        }
+      }
+    }
+    return count;
+  }, [estado]);
+
+  if (cargando) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-[#F4F6F8] dark:bg-slate-950 p-6">
+        <p className="text-base font-semibold text-slate-700 dark:text-slate-300">
+          Cargando caja local...
+        </p>
+      </div>
+    );
+  }
+
+  if (errorCarga || !estado) {
+    return (
+      <div className="min-h-dvh flex flex-col items-center justify-center bg-[#F4F6F8] dark:bg-slate-950 p-6 text-center space-y-3">
+        <p className="text-base font-bold text-red-600 dark:text-red-400">
+          {errorCarga ?? 'No se pudo iniciar la base local.'}
+        </p>
+        <button
+          type="button"
+          onClick={() => void refrescarEstado()}
+          className="min-h-[48px] px-5 rounded-xl bg-slate-900 text-white text-sm font-bold"
+        >
+          Reintentar
+        </button>
+      </div>
+    );
+  }
+
+  if (!usuario) {
+    return (
+      <PinLockScreen
+        nombreMercado={estado.configuracion.nombre_mercado}
+        temaOscuro={temaOscuro}
+        onToggleTema={() => setTemaOscuro((v) => !v)}
+        avisoExterno={avisoLoginExterno}
+        onLimpiarAvisoExterno={() => setAvisoLoginExterno(null)}
+        onAuthenticated={(sesion, opciones) => {
+          setUsuario(sesion);
+          setAvisoLoginExterno(null);
+          setAvisoSesion(opciones?.aviso ?? null);
+          setTabDueno('VENDER');
+          setTabVendedor('VENDER');
+        }}
+      />
+    );
+  }
+
+  const esDueno = usuario.rol === 'DUENO';
+
+  return (
+    <div className="h-dvh flex flex-col bg-[#F4F6F8] dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+      {/* Barra superior compacta */}
+      <header className="shrink-0 h-13 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 flex items-center justify-between gap-2">
+        <div className="min-w-0 flex items-center gap-2">
+          <span className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-white truncate">
+            {estado.configuracion.nombre_mercado}
+          </span>
+          <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+            · {esDueno ? 'Dueño' : 'Vendedor'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!isOnline && (
+            <span
+              className="inline-flex items-center gap-1 text-xs font-bold text-amber-700 dark:text-amber-400 px-2"
+              title="Sin internet. Todo se guarda en el teléfono."
+            >
+              <WifiOff className="h-4 w-4" />
+              <span className="hidden sm:inline">Sin conexión</span>
+            </span>
+          )}
+          <PWAInstallButton />
+          <button
+            type="button"
+            onClick={() => setTemaOscuro((v) => !v)}
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Cambiar tema claro u oscuro"
+          >
+            {temaOscuro ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={cerrarSesion}
+            className="min-h-[40px] px-2.5 inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
+            aria-label="Bloquear caja y cambiar usuario"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            <span>PIN</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Aviso de sesión sin conexión */}
+      {avisoSesion && (
+        <div
+          role="status"
+          className="shrink-0 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-900 px-3 py-1.5 flex items-center justify-between gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200"
+        >
+          <span className="min-w-0 break-words">{avisoSesion}</span>
+          <button
+            type="button"
+            onClick={() => setAvisoSesion(null)}
+            aria-label="Cerrar aviso de sesión"
+            className="shrink-0 p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Alerta no bloqueante si la tasa tiene más de 24h o no tiene fecha */}
+      {alertaTasaVieja && (
+        <div
+          role="status"
+          className="shrink-0 bg-amber-100 dark:bg-amber-950/80 border-b border-amber-300 dark:border-amber-800 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+        >
+          <div className="flex items-start sm:items-center gap-1.5 text-xs font-bold text-amber-950 dark:text-amber-100 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400 mt-0.5 sm:mt-0" />
+            <span>
+              Atención: la tasa tiene más de 24 horas o no tiene fecha. Los precios pueden estar mal.
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={actualizandoTasas}
+              onClick={() => void ejecutarActualizacionTasas(false)}
+              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-700 dark:bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${actualizandoTasas ? 'animate-spin' : ''}`} />
+              <span>{actualizandoTasas ? 'Actualizando...' : 'Actualizar ahora'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (esDueno) {
+                  setTabDueno('AJUSTES');
+                  setEnfocarManualNonce((n) => n + 1);
+                } else {
+                  setAvisoSoloDuenoManual(true);
+                }
+              }}
+              className="min-h-[34px] rounded-lg border border-amber-700/40 dark:border-amber-500/40 bg-white/80 dark:bg-slate-900 px-2.5 py-1 text-xs font-bold text-amber-950 dark:text-amber-200 whitespace-nowrap"
+            >
+              Poner manual
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Aviso corto del resultado de actualización de tasa */}
+      {avisoTasa && (
+        <div
+          role="status"
+          className={`shrink-0 border-b px-3 py-1.5 flex items-center justify-between gap-2 text-xs font-semibold ${
+            avisoTasa.tipo === 'ok'
+              ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-200'
+              : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200'
+          }`}
+        >
+          <span className="min-w-0 break-words">{avisoTasa.texto}</span>
+          <button
+            type="button"
+            onClick={() => setAvisoTasa(null)}
+            aria-label="Cerrar aviso de tasa"
+            className="shrink-0 p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Aviso discreto si falló el registro en el historial separado */}
+      {avisoHistorial && (
+        <div
+          role="status"
+          className="shrink-0 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 py-1 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-300"
+        >
+          <span className="min-w-0 truncate">{avisoHistorial}</span>
+          <button
+            type="button"
+            onClick={() => setAvisoHistorial(null)}
+            aria-label="Cerrar aviso de historial"
+            className="shrink-0 p-1 rounded hover:bg-black/10 dark:hover:bg-white/10"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Aviso si hace > 24 h sin respaldo completo */}
+      {esDueno && alertaRespaldo24h && tabDueno !== 'AJUSTES' && (
+        <div className="shrink-0 bg-amber-100 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-900 px-3 py-1.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
+            <span className="truncate">Hace más de 24 h sin respaldo en archivo</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTabDueno('AJUSTES')}
+            className="shrink-0 rounded-lg bg-amber-800 dark:bg-amber-600 px-2.5 py-1 text-xs font-bold text-white"
+          >
+            Respaldar
+          </button>
+        </div>
+      )}
+
+      {/* Contenido principal */}
+      <main className="flex-1 min-h-0 mx-auto w-full max-w-7xl overflow-hidden">
+        {esDueno ? (
+          <>
+            {tabDueno === 'VENDER' && (
+              <VentaRapidaView
+                configuracion={estado.configuracion}
+                productos={estado.productos}
+                movimientosInventario={estado.movimientosInventario}
+                usuario={usuario}
+                onVentaRegistrada={async () => {
+                  await refrescarEstado();
+                }}
+              />
+            )}
+            {tabDueno === 'VENTAS' && (
+              <HistorialVentasView
+                ventas={estado.ventas}
+                ventaItems={estado.ventaItems}
+                movimientosCaja={estado.movimientosCaja}
+                usuario={usuario}
+                onRefrescar={refrescarEstado}
+              />
+            )}
+            {tabDueno === 'STOCK' && (
+              <InventarioView
+                configuracion={estado.configuracion}
+                productos={estado.productos}
+                movimientos={estado.movimientosInventario}
+                conteos={estado.conteosFisicos}
+                usuario={usuario}
+                onRefrescar={refrescarEstado}
+              />
+            )}
+            {tabDueno === 'CAJA' && (
+              <CajaView
+                ventas={estado.ventas}
+                movimientosCaja={estado.movimientosCaja}
+                cierresCaja={estado.cierresCaja}
+                usuario={usuario}
+                onRefrescar={refrescarEstado}
+              />
+            )}
+            {tabDueno === 'AJUSTES' && (
+              <AjustesRespaldoView
+                configuracion={estado.configuracion}
+                historialTasas={estado.historialTasas}
+                historialCambios={historialCambios}
+                usuarios={estado.usuarios}
+                ventas={estado.ventas}
+                movimientosCaja={estado.movimientosCaja}
+                productos={estado.productos}
+                ventaItems={estado.ventaItems}
+                usuario={usuario}
+                alertaRespaldo24h={alertaRespaldo24h}
+                actualizandoTasas={actualizandoTasas}
+                onActualizarTasaAhora={() => ejecutarActualizacionTasas(false)}
+                enfocarManualNonce={enfocarManualNonce}
+                onRefrescar={refrescarEstado}
+              />
+            )}
+          </>
+        ) : (
+          <>
+            {tabVendedor === 'VENDER' && (
+              <VentaRapidaView
+                configuracion={estado.configuracion}
+                productos={estado.productos}
+                movimientosInventario={estado.movimientosInventario}
+                usuario={usuario}
+                onVentaRegistrada={async () => {
+                  await refrescarEstado();
+                }}
+              />
+            )}
+            {tabVendedor === 'PRECIOS' && (
+              <PreciosVendedorView
+                configuracion={estado.configuracion}
+                productos={estado.productos}
+                movimientosInventario={estado.movimientosInventario}
+              />
+            )}
+          </>
+        )}
+      </main>
+
+      {/* Navegación inferior ergonómica para pulgar */}
+      <nav
+        aria-label="Navegación principal"
+        className="shrink-0 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pb-safe"
+      >
+        {esDueno ? (
+          <div className="mx-auto max-w-2xl grid grid-cols-5 h-15">
+            {(
+              [
+                { id: 'VENDER', label: 'Vender', Icon: ShoppingCart },
+                { id: 'VENTAS', label: 'Ventas', Icon: ReceiptText },
+                {
+                  id: 'STOCK',
+                  label: totalAlertasStock > 0 ? `Stock (${totalAlertasStock})` : 'Stock',
+                  Icon: Boxes,
+                },
+                { id: 'CAJA', label: 'Caja', Icon: Wallet },
+                { id: 'AJUSTES', label: 'Ajustes', Icon: Settings },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const activa = tabDueno === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTabDueno(id)}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-bold transition ${
+                    activa
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : id === 'STOCK' && totalAlertasStock > 0
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Icon className="h-5 w-5" strokeWidth={activa ? 2.4 : 2} />
+                  <span className="truncate max-w-full px-0.5">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="mx-auto max-w-md grid grid-cols-2 h-15">
+            {(
+              [
+                { id: 'VENDER', label: 'Venta Rápida', Icon: ShoppingCart },
+                { id: 'PRECIOS', label: 'Ver Precios', Icon: ClipboardList },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const activa = tabVendedor === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTabVendedor(id)}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-xs font-bold transition ${
+                    activa
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <Icon className="h-5 w-5" strokeWidth={activa ? 2.4 : 2} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </nav>
+
+      {/* Aviso si un Vendedor pulsa Poner manual */}
+      {avisoSoloDuenoManual && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-xl">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Tasa manual (solo Dueño)
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Solo el Dueño con su PIN puede modificar la tasa manual. Puedes seguir vendiendo o cambiar de usuario.
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setAvisoSoloDuenoManual(false)}
+                className="min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                Seguir vendiendo
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAvisoSoloDuenoManual(false);
+                  cerrarSesion();
+                }}
+                className="min-h-[44px] rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white"
+              >
+                PIN de Dueño
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
