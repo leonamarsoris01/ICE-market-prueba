@@ -50,7 +50,7 @@ export function suscribirSesionExpirada(listener: (mensaje: string) => void): ()
   };
 }
 
-function notificarSesionExpirada(mensaje: string): void {
+export function notificarSesionExpirada(mensaje: string): void {
   for (const listener of sesionExpiradaListeners) {
     try {
       listener(mensaje);

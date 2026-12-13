@@ -86,8 +86,9 @@ export const DEMO_PRODUCT_IDS: ReadonlySet<string> = new Set([
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 export type HandlerCambioSync = (params: {
-  tipo: 'config' | 'producto';
+  tipo: 'config' | 'producto' | 'venta' | 'anular';
   ids: string[];
+  motivo?: string;
   usuario?: UsuarioSesion | null;
 }) => Promise<void>;
 
@@ -98,8 +99,9 @@ export function registrarHandlerCambioSync(handler: HandlerCambioSync): void {
 }
 
 async function notificarCambioSync(params: {
-  tipo: 'config' | 'producto';
+  tipo: 'config' | 'producto' | 'venta' | 'anular';
   ids: string[];
+  motivo?: string;
   usuario?: UsuarioSesion | null;
 }): Promise<void> {
   if (!handlerCambioSync || params.ids.length === 0) return;
@@ -897,6 +899,11 @@ export async function registrarVentaRapida(params: {
   for (const mov of movimientosAGuardar) movStore.put(mov);
 
   await txDone(tx);
+  await notificarCambioSync({
+    tipo: 'venta',
+    ids: [venta.id],
+    usuario,
+  });
   return venta;
 }
 
@@ -970,6 +977,12 @@ export async function anularVenta(params: {
   }
 
   await txDone(tx);
+  await notificarCambioSync({
+    tipo: 'anular',
+    ids: [ventaId],
+    motivo: motivoLimpio,
+    usuario,
+  });
 }
 
 export async function guardarProducto(params: {

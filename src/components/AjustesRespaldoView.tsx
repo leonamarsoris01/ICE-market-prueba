@@ -52,9 +52,17 @@ import {
   type PasoRedondeoCup,
 } from '../lib/preciosSugeridos';
 import {
+  leerEstadoAjustesSync,
+  listarVentasRechazadas,
+  reintentarVentaRechazada,
   subirCatalogoInicial,
+  subirInventarioInicial,
+  suscribirDatosActualizadosSync,
+  suscribirEstadoSync,
+  type EstadoAjustesSync,
   type ProgresoSubidaCatalogo,
   type ResultadoSubidaCatalogo,
+  type VentaRechazadaInfo,
 } from '../lib/sincronizacion';
 import {
   MONEDAS,
@@ -237,6 +245,41 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   const [subiendoCatalogo, setSubiendoCatalogo] = useState(false);
   const [progresoSubida, setProgresoSubida] = useState<ProgresoSubidaCatalogo | null>(null);
   const [resumenSubida, setResumenSubida] = useState<ResultadoSubidaCatalogo | null>(null);
+  const [confirmSubirInventario, setConfirmSubirInventario] = useState(false);
+  const [subiendoInventario, setSubiendoInventario] = useState(false);
+  const [progresoInventario, setProgresoInventario] = useState<ProgresoSubidaCatalogo | null>(null);
+  const [resumenInventario, setResumenInventario] = useState<ResultadoSubidaCatalogo | null>(null);
+  const [estadoAjustesSync, setEstadoAjustesSync] = useState<EstadoAjustesSync>({
+    corte_en: null,
+    inventario_inicial_subido: false,
+  });
+  const [ventasRechazadas, setVentasRechazadas] = useState<VentaRechazadaInfo[]>([]);
+  const [reintentandoClave, setReintentandoClave] = useState<string | null>(null);
+
+  useEffect(() => {
+    let activo = true;
+    const cargarSyncExtra = async () => {
+      const [ajustes, rechazadas] = await Promise.all([
+        leerEstadoAjustesSync(),
+        listarVentasRechazadas(),
+      ]);
+      if (!activo) return;
+      setEstadoAjustesSync(ajustes);
+      setVentasRechazadas(rechazadas);
+    };
+    void cargarSyncExtra();
+    const unsubEstado = suscribirEstadoSync(() => {
+      void cargarSyncExtra();
+    });
+    const unsubDatos = suscribirDatosActualizadosSync(() => {
+      void cargarSyncExtra();
+    });
+    return () => {
+      activo = false;
+      unsubEstado();
+      unsubDatos();
+    };
+  }, []);
 
   useEffect(() => {
     setTasaUsd(formatearCentavos(configuracion.tasas_actuales.USD, false).replace(/,/g, ''));
@@ -735,6 +778,57 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     }
   };
 
+  const manejarConfirmarSubirInventario = async () => {
+    setConfirmSubirInventario(false);
+    setSubiendoInventario(true);
+    setProgresoInventario(null);
+    setResumenInventario(null);
+    setMensaje(null);
+    try {
+      const res = await subirInventarioInicial(usuario, (prog) => {
+        setProgresoInventario(prog);
+      });
+      setResumenInventario(res);
+      const ajustes = await leerEstadoAjustesSync();
+      setEstadoAjustesSync(ajustes);
+      await onRefrescar();
+      if (res.errores === 0) {
+        mostrarOk(
+          `Inventario inicial listo: ${res.subidos} subidos, ${res.yaExistian} ya existían.`
+        );
+      } else {
+        mostrarErr(
+          new Error(
+            `Inventario inicial con ${res.errores} errores de red. Puedes volver a intentarlo.`
+          )
+        );
+      }
+    } catch (err) {
+      mostrarErr(err);
+    } finally {
+      setSubiendoInventario(false);
+    }
+  };
+
+  const manejarReintentarVenta = async (clave: string) => {
+    setReintentandoClave(clave);
+    setMensaje(null);
+    try {
+      await reintentarVentaRechazada(clave);
+      const rechazadas = await listarVentasRechazadas();
+      setVentasRechazadas(rechazadas);
+      await onRefrescar();
+      const sigueRechazada = rechazadas.some((r) => r.clave === clave);
+      if (!sigueRechazada) {
+        mostrarOk('Reintento enviado al servidor.');
+      }
+    } catch (err) {
+      mostrarErr(err);
+    } finally {
+      setReintentandoClave(null);
+    }
+  };
+
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden px-3 py-3 space-y-4 pb-8">
       {mensaje && (
@@ -1077,35 +1171,63 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
                 Sincronización inicial con servidor
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Envía la configuración y todos los productos a la nube compartida sin sobrescribir lo que ya exista en el servidor.
+                Envía la configuración, los productos y el inventario inicial a la nube compartida sin sobrescribir lo que ya exista.
               </p>
+              {estadoAjustesSync.corte_en && (
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 mt-1">
+                  Punto de corte activo desde{' '}
+                  {new Date(estadoAjustesSync.corte_en).toLocaleString('es-ES')}
+                </p>
+              )}
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={procesando || subiendoCatalogo}
-            onClick={() => void manejarSubirCatalogo()}
-            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-emerald-600 px-4 text-sm font-bold text-white disabled:opacity-50"
-          >
-            <CloudUpload className="h-4 w-4" />
-            <span>
-              {subiendoCatalogo && progresoSubida
-                ? `Subiendo ${progresoSubida.actual} de ${progresoSubida.total}...`
-                : 'Subir catálogo al servidor'}
-            </span>
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={procesando || subiendoCatalogo || subiendoInventario}
+              onClick={() => void manejarSubirCatalogo()}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-emerald-600 px-4 text-sm font-bold text-white disabled:opacity-50"
+            >
+              <CloudUpload className="h-4 w-4" />
+              <span>
+                {subiendoCatalogo && progresoSubida
+                  ? `Subiendo ${progresoSubida.actual} de ${progresoSubida.total}...`
+                  : 'Subir catálogo al servidor'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={procesando || subiendoCatalogo || subiendoInventario}
+              onClick={() => setConfirmSubirInventario(true)}
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 text-sm font-bold text-slate-800 dark:text-slate-100 disabled:opacity-50"
+            >
+              <Upload className="h-4 w-4" />
+              <span>
+                {subiendoInventario && progresoInventario
+                  ? `Subiendo ${progresoInventario.actual} de ${progresoInventario.total}...`
+                  : 'Subir inventario inicial'}
+              </span>
+            </button>
+          </div>
 
           {subiendoCatalogo && progresoSubida && (
             <p className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
-              {progresoSubida.actual} de {progresoSubida.total} · {progresoSubida.nombreActual}
+              Catálogo: {progresoSubida.actual} de {progresoSubida.total} · {progresoSubida.nombreActual}
+            </p>
+          )}
+
+          {subiendoInventario && progresoInventario && (
+            <p className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+              Inventario: {progresoInventario.actual} de {progresoInventario.total} · {progresoInventario.nombreActual}
             </p>
           )}
 
           {resumenSubida && (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs space-y-1 tabular-nums">
               <p className="font-bold text-slate-800 dark:text-slate-200">
-                Resumen ({resumenSubida.total} documentos):
+                Resumen catálogo ({resumenSubida.total} documentos):
               </p>
               <p className="text-emerald-700 dark:text-emerald-400 font-semibold">
                 Subidos nuevos: {resumenSubida.subidos}
@@ -1120,6 +1242,72 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
               )}
             </div>
           )}
+
+          {resumenInventario && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs space-y-1 tabular-nums">
+              <p className="font-bold text-slate-800 dark:text-slate-200">
+                Resumen inventario inicial ({resumenInventario.total} lotes):
+              </p>
+              <p className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                Subidos: {resumenInventario.subidos}
+              </p>
+              <p className="text-slate-600 dark:text-slate-300 font-semibold">
+                Ya existían: {resumenInventario.yaExistian}
+              </p>
+              {resumenInventario.errores > 0 && (
+                <p className="text-red-600 dark:text-red-400 font-semibold">
+                  Con error: {resumenInventario.errores}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Ventas con problema de envío */}
+      {ventasRechazadas.length > 0 && (
+        <section className="rounded-2xl border border-red-200 dark:border-red-900 bg-white dark:bg-slate-900 p-4 space-y-3">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Ventas con problema de envío ({ventasRechazadas.length})
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Estas operaciones siguen guardadas en el teléfono, pero el servidor las rechazó.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {ventasRechazadas.map((item) => (
+              <div
+                key={item.clave}
+                className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
+                    {item.tipo === 'anular' ? 'Anulación · ' : ''}
+                    {item.folio_local !== null ? `Venta #${item.folio_local}` : item.venta_id}
+                  </p>
+                  <p className="text-xs text-red-700 dark:text-red-300 break-words mt-0.5">
+                    {item.error}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={procesando || reintentandoClave === item.clave}
+                  onClick={() => void manejarReintentarVenta(item.clave)}
+                  className="min-h-[40px] px-3 rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${reintentandoClave === item.clave ? 'animate-spin' : ''}`}
+                  />
+                  <span>Reintentar</span>
+                </button>
+              </div>
+            ))}
+          </div>
         </section>
       )}
 
@@ -1911,6 +2099,39 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
                 className="min-h-[46px] rounded-xl bg-amber-600 text-xs font-bold text-white"
               >
                 Confirmar cambio
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal de confirmación para subir inventario inicial */}
+      {confirmSubirInventario && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-xl">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Subir inventario inicial
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Esto fija el punto de partida del stock en el servidor. Las ventas anteriores a este momento no se enviarán.
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmSubirInventario(false)}
+                className="min-h-[46px] rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void manejarConfirmarSubirInventario()}
+                className="min-h-[46px] rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white"
+              >
+                Confirmar y subir
               </button>
             </div>
           </div>

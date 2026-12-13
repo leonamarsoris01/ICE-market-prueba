@@ -105,16 +105,19 @@ export function generarId(): string {
   return `${Date.now().toString(36)}-${generarSalt()}`;
 }
 
-export async function hashPin(pin: string, salt: string): Promise<string> {
-  const payload = `${salt}:${pin}`;
+export async function sha256Hex(texto: string): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
     try {
       const encoder = new TextEncoder();
-      const digest = await crypto.subtle.digest('SHA-256', encoder.encode(payload));
+      const digest = await crypto.subtle.digest('SHA-256', encoder.encode(texto));
       return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
     } catch {
-      return sha256Fallback(payload);
+      return sha256Fallback(texto);
     }
   }
-  return sha256Fallback(payload);
+  return sha256Fallback(texto);
+}
+
+export async function hashPin(pin: string, salt: string): Promise<string> {
+  return sha256Hex(`${salt}:${pin}`);
 }

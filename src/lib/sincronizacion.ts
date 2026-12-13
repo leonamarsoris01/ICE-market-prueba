@@ -1,25 +1,42 @@
 import { abrirDB, registrarHandlerCambioSync } from '../db/indexedDb';
+import { calcularLotesPorProducto } from './calculos';
+import { sha256Hex } from './crypto';
+import { apiFetch, leerSesionServidor, notificarSesionExpirada } from './servidor';
 import type {
   Configuracion,
   Moneda,
+  MovimientoInventario,
   Producto,
   TasasDetallePorMoneda,
   UnidadMedida,
   UsuarioSesion,
+  Venta,
+  VentaItem,
 } from '../types/modelo';
-import { apiFetch, leerSesionServidor } from './servidor';
 
 export const SYNC_DB_NAME = 'ice_market_sync';
-export const SYNC_DB_VERSION = 1;
+export const SYNC_DB_VERSION = 2;
 
 const STORE_VERSIONES = 'versiones';
 const STORE_PENDIENTES = 'pendientes';
+const STORE_COLA_ENVIO = 'cola_envio';
+const STORE_FOLIOS_SERVIDOR = 'folios_servidor';
+const STORE_AJUSTES = 'ajustes';
+
 const STORAGE_ULTIMA_BAJADA_KEY = 'ice_sync_ultima_bajada_v1';
 
 const APP_STORE_CONFIGURACION = 'configuracion';
 const APP_STORE_PRODUCTOS = 'productos';
+const APP_STORE_VENTAS = 'ventas';
+const APP_STORE_VENTA_ITEMS = 'venta_items';
+const APP_STORE_MOVIMIENTOS_INVENTARIO = 'movimientos_inventario';
+
+const AJUSTE_CORTE_EN = 'corte_en';
+const AJUSTE_INVENTARIO_INICIAL_SUBIDO = 'inventario_inicial_subido';
 
 export type TipoDocSync = 'config' | 'producto';
+export type TipoColaEnvio = 'venta' | 'anular';
+export type EstadoColaEnvio = 'pendiente' | 'rechazada';
 
 export interface RegistroVersionSync {
   clave: string;
@@ -37,10 +54,43 @@ export interface RegistroPendienteSync {
   creado_en: string;
 }
 
+export interface RegistroColaEnvio {
+  clave: string;
+  tipo: TipoColaEnvio;
+  venta_id: string;
+  creado_en: string;
+  estado: EstadoColaEnvio;
+  error: string | null;
+  intentos: number;
+  motivo?: string;
+}
+
+export interface RegistroFolioServidor {
+  venta_id: string;
+  folio: number;
+  actualizado_en: string;
+}
+
+interface RegistroAjusteSync {
+  clave: string;
+  valor: string | boolean;
+}
+
 export interface EstadoSync {
   sincronizando: boolean;
   pendientes: number;
+  ventasPendientes: number;
+  ventasRechazadas: number;
   ultimaBajadaEn: string | null;
+}
+
+export interface VentaRechazadaInfo {
+  clave: string;
+  tipo: TipoColaEnvio;
+  venta_id: string;
+  folio_local: number | null;
+  error: string;
+  creado_en: string;
 }
 
 export interface AvisoSync {
@@ -61,6 +111,11 @@ export interface ResultadoSubidaCatalogo {
   errores: number;
 }
 
+export interface EstadoAjustesSync {
+  corte_en: string | null;
+  inventario_inicial_subido: boolean;
+}
+
 let syncDbPromise: Promise<IDBDatabase> | null = null;
 let sincronizandoAhora = false;
 let encolandoSync = false;
@@ -72,6 +127,10 @@ const datosActualizadosListeners = new Set<() => void>();
 
 function claveDoc(tipo: TipoDocSync, id: string): string {
   return `${tipo}:${id}`;
+}
+
+function claveCola(tipo: TipoColaEnvio, ventaId: string): string {
+  return `${tipo}:${ventaId}`;
 }
 
 function leerUltimaBajadaEn(): string | null {
@@ -120,6 +179,17 @@ function abrirSyncDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_PENDIENTES)) {
         const s = db.createObjectStore(STORE_PENDIENTES, { keyPath: 'clave' });
         s.createIndex('creado_en', 'creado_en', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_COLA_ENVIO)) {
+        const s = db.createObjectStore(STORE_COLA_ENVIO, { keyPath: 'clave' });
+        s.createIndex('creado_en', 'creado_en', { unique: false });
+        s.createIndex('estado', 'estado', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_FOLIOS_SERVIDOR)) {
+        db.createObjectStore(STORE_FOLIOS_SERVIDOR, { keyPath: 'venta_id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_AJUSTES)) {
+        db.createObjectStore(STORE_AJUSTES, { keyPath: 'clave' });
       }
     };
 
@@ -205,11 +275,234 @@ async function quitarPendienteSync(tipo: TipoDocSync, id: string): Promise<void>
   await txDone(tx);
 }
 
+// ==========================================
+// Ajustes, Folios de Servidor y Cola de Ventas
+// ==========================================
+
+async function leerCorteEn(): Promise<string | null> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readonly');
+  const reg = await reqToPromise<RegistroAjusteSync | undefined>(
+    tx.objectStore(STORE_AJUSTES).get(AJUSTE_CORTE_EN)
+  );
+  if (!reg || typeof reg.valor !== 'string' || !reg.valor) return null;
+  return Number.isFinite(Date.parse(reg.valor)) ? reg.valor : null;
+}
+
+async function depurarVentasAnterioresACorte(corteEn: string): Promise<void> {
+  const corteMs = Date.parse(corteEn);
+  if (!Number.isFinite(corteMs)) return;
+
+  const dbSync = await abrirSyncDB();
+  const txCola = dbSync.transaction([STORE_COLA_ENVIO], 'readonly');
+  const items = await reqToPromise<RegistroColaEnvio[]>(
+    txCola.objectStore(STORE_COLA_ENVIO).getAll()
+  );
+  if (items.length === 0) return;
+
+  const dbApp = await abrirDB();
+  const txVentas = dbApp.transaction([APP_STORE_VENTAS], 'readonly');
+  const ventasStore = txVentas.objectStore(APP_STORE_VENTAS);
+
+  const ventasIds = Array.from(new Set(items.map((i) => i.venta_id)));
+  const ventas = await Promise.all(
+    ventasIds.map((vid) => reqToPromise<Venta | undefined>(ventasStore.get(vid)))
+  );
+  const ventaPorId = new Map<string, Venta>();
+  for (let i = 0; i < ventasIds.length; i++) {
+    const v = ventas[i];
+    if (v) ventaPorId.set(ventasIds[i], v);
+  }
+
+  const clavesABorrar: string[] = [];
+  for (const item of items) {
+    const venta = ventaPorId.get(item.venta_id);
+    const fechaMs = venta ? Date.parse(venta.creado_en) : Date.parse(item.creado_en);
+    if (Number.isFinite(fechaMs) && fechaMs <= corteMs) {
+      clavesABorrar.push(item.clave);
+    }
+  }
+
+  if (clavesABorrar.length > 0) {
+    const txDel = dbSync.transaction([STORE_COLA_ENVIO], 'readwrite');
+    const delStore = txDel.objectStore(STORE_COLA_ENVIO);
+    for (const c of clavesABorrar) {
+      delStore.delete(c);
+    }
+    await txDone(txDel);
+  }
+}
+
+async function guardarCorteEn(iso: string): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readwrite');
+  tx.objectStore(STORE_AJUSTES).put({
+    clave: AJUSTE_CORTE_EN,
+    valor: iso,
+  } satisfies RegistroAjusteSync);
+  await txDone(tx);
+  await depurarVentasAnterioresACorte(iso);
+}
+
+async function marcarInventarioInicialSubido(): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readwrite');
+  tx.objectStore(STORE_AJUSTES).put({
+    clave: AJUSTE_INVENTARIO_INICIAL_SUBIDO,
+    valor: true,
+  } satisfies RegistroAjusteSync);
+  await txDone(tx);
+}
+
+export async function leerEstadoAjustesSync(): Promise<EstadoAjustesSync> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readonly');
+  const store = tx.objectStore(STORE_AJUSTES);
+  const [corteReg, invReg] = await Promise.all([
+    reqToPromise<RegistroAjusteSync | undefined>(store.get(AJUSTE_CORTE_EN)),
+    reqToPromise<RegistroAjusteSync | undefined>(store.get(AJUSTE_INVENTARIO_INICIAL_SUBIDO)),
+  ]);
+  return {
+    corte_en:
+      corteReg && typeof corteReg.valor === 'string' && Number.isFinite(Date.parse(corteReg.valor))
+        ? corteReg.valor
+        : null,
+    inventario_inicial_subido: Boolean(invReg && invReg.valor === true),
+  };
+}
+
+async function leerFolioServidor(ventaId: string): Promise<number | null> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_FOLIOS_SERVIDOR], 'readonly');
+  const reg = await reqToPromise<RegistroFolioServidor | undefined>(
+    tx.objectStore(STORE_FOLIOS_SERVIDOR).get(ventaId)
+  );
+  return reg && typeof reg.folio === 'number' && Number.isFinite(reg.folio) ? reg.folio : null;
+}
+
+async function guardarFolioServidor(ventaId: string, folio: number): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_FOLIOS_SERVIDOR], 'readwrite');
+  tx.objectStore(STORE_FOLIOS_SERVIDOR).put({
+    venta_id: ventaId,
+    folio,
+    actualizado_en: new Date().toISOString(),
+  } satisfies RegistroFolioServidor);
+  await txDone(tx);
+}
+
+export async function leerFoliosServidorMapa(): Promise<Record<string, number>> {
+  try {
+    const db = await abrirSyncDB();
+    const tx = db.transaction([STORE_FOLIOS_SERVIDOR], 'readonly');
+    const lista = await reqToPromise<RegistroFolioServidor[]>(
+      tx.objectStore(STORE_FOLIOS_SERVIDOR).getAll()
+    );
+    const mapa: Record<string, number> = {};
+    for (const r of lista) {
+      if (r && typeof r.venta_id === 'string' && typeof r.folio === 'number') {
+        mapa[r.venta_id] = r.folio;
+      }
+    }
+    return mapa;
+  } catch {
+    return {};
+  }
+}
+
+async function leerRegistroColaEnvio(clave: string): Promise<RegistroColaEnvio | null> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_COLA_ENVIO], 'readonly');
+  const reg = await reqToPromise<RegistroColaEnvio | undefined>(
+    tx.objectStore(STORE_COLA_ENVIO).get(clave)
+  );
+  return reg ?? null;
+}
+
+async function guardarRegistroColaEnvio(reg: RegistroColaEnvio): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_COLA_ENVIO], 'readwrite');
+  tx.objectStore(STORE_COLA_ENVIO).put(reg);
+  await txDone(tx);
+}
+
+async function quitarRegistroColaEnvio(clave: string): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_COLA_ENVIO], 'readwrite');
+  tx.objectStore(STORE_COLA_ENVIO).delete(clave);
+  await txDone(tx);
+}
+
+async function listarColaEnvio(): Promise<RegistroColaEnvio[]> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_COLA_ENVIO], 'readonly');
+  const lista = await reqToPromise<RegistroColaEnvio[]>(
+    tx.objectStore(STORE_COLA_ENVIO).getAll()
+  );
+  return lista.sort((a, b) => {
+    const cmp = a.creado_en.localeCompare(b.creado_en);
+    if (cmp !== 0) return cmp;
+    if (a.venta_id === b.venta_id && a.tipo !== b.tipo) {
+      return a.tipo === 'venta' ? -1 : 1;
+    }
+    return a.clave.localeCompare(b.clave);
+  });
+}
+
+async function contarColaEnvioPorEstado(): Promise<{ pendientes: number; rechazadas: number }> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_COLA_ENVIO], 'readonly');
+  const lista = await reqToPromise<RegistroColaEnvio[]>(
+    tx.objectStore(STORE_COLA_ENVIO).getAll()
+  );
+  let pendientes = 0;
+  let rechazadas = 0;
+  for (const r of lista) {
+    if (r.estado === 'rechazada') {
+      rechazadas++;
+    } else {
+      pendientes++;
+    }
+  }
+  return { pendientes, rechazadas };
+}
+
+export async function listarVentasRechazadas(): Promise<VentaRechazadaInfo[]> {
+  try {
+    const cola = await listarColaEnvio();
+    const rechazadas = cola.filter((r) => r.estado === 'rechazada');
+    if (rechazadas.length === 0) return [];
+
+    const dbApp = await abrirDB();
+    const tx = dbApp.transaction([APP_STORE_VENTAS], 'readonly');
+    const store = tx.objectStore(APP_STORE_VENTAS);
+    const ventas = await Promise.all(
+      rechazadas.map((r) => reqToPromise<Venta | undefined>(store.get(r.venta_id)))
+    );
+
+    return rechazadas.map((r, idx) => ({
+      clave: r.clave,
+      tipo: r.tipo,
+      venta_id: r.venta_id,
+      folio_local: ventas[idx]?.folio ?? null,
+      error: r.error ?? 'Error desconocido al enviar al servidor.',
+      creado_en: r.creado_en,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function obtenerEstadoSync(): Promise<EstadoSync> {
-  const pendientes = await contarPendientesSync().catch(() => 0);
+  const [pendientes, colaConteo] = await Promise.all([
+    contarPendientesSync().catch(() => 0),
+    contarColaEnvioPorEstado().catch(() => ({ pendientes: 0, rechazadas: 0 })),
+  ]);
   return {
     sincronizando: sincronizandoAhora || encolandoSync,
     pendientes,
+    ventasPendientes: colaConteo.pendientes,
+    ventasRechazadas: colaConteo.rechazadas,
     ultimaBajadaEn: leerUltimaBajadaEn(),
   };
 }
@@ -771,6 +1064,371 @@ async function enviarColaPendientes(usuario?: UsuarioSesion | null): Promise<{
   return { huboCambiosLocales, noAutorizado };
 }
 
+function respuestaStockTieneFilas(body: unknown): boolean {
+  if (Array.isArray(body)) return body.length > 0;
+  if (!body || typeof body !== 'object') return false;
+  const obj = body as Record<string, unknown>;
+  for (const key of ['stock', 'rows', 'items', 'docs', 'data', 'resultados', 'lotes']) {
+    if (Array.isArray(obj[key]) && (obj[key] as unknown[]).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function verificarOCrearCorteDesdeStockSiFalta(): Promise<{
+  corteEn: string | null;
+  noAutorizado: boolean;
+}> {
+  const actual = await leerCorteEn();
+  if (actual) {
+    return { corteEn: actual, noAutorizado: false };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { corteEn: null, noAutorizado: false };
+  }
+  if (!leerSesionServidor()?.token) {
+    return { corteEn: null, noAutorizado: false };
+  }
+
+  try {
+    const resp = await apiFetch('/stock', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para enviar las ventas pendientes');
+      return { corteEn: null, noAutorizado: true };
+    }
+    if (!resp.ok) {
+      return { corteEn: null, noAutorizado: false };
+    }
+    const body = (await resp.json().catch(() => null)) as unknown;
+    if (respuestaStockTieneFilas(body)) {
+      const ahora = new Date().toISOString();
+      await guardarCorteEn(ahora);
+      return { corteEn: ahora, noAutorizado: false };
+    }
+    return { corteEn: null, noAutorizado: false };
+  } catch {
+    return { corteEn: null, noAutorizado: false };
+  }
+}
+
+async function leerDatosLocalesVenta(ventaId: string): Promise<{
+  venta: Venta | null;
+  items: VentaItem[];
+  movimientos: MovimientoInventario[];
+}> {
+  const db = await abrirDB();
+  const tx = db.transaction(
+    [APP_STORE_VENTAS, APP_STORE_VENTA_ITEMS, APP_STORE_MOVIMIENTOS_INVENTARIO],
+    'readonly'
+  );
+  const [venta, items, movimientos] = await Promise.all([
+    reqToPromise<Venta | undefined>(tx.objectStore(APP_STORE_VENTAS).get(ventaId)),
+    reqToPromise<VentaItem[]>(
+      tx.objectStore(APP_STORE_VENTA_ITEMS).index('venta_id').getAll(ventaId)
+    ),
+    reqToPromise<MovimientoInventario[]>(
+      tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO).index('venta_id').getAll(ventaId)
+    ),
+  ]);
+  return {
+    venta: venta ?? null,
+    items,
+    movimientos,
+  };
+}
+
+function extraerMensajeErrorServidor(body: unknown, fallback: string): string {
+  if (body && typeof body === 'object') {
+    const obj = body as Record<string, unknown>;
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.mensaje === 'string' && obj.mensaje.trim()) return obj.mensaje.trim();
+  }
+  return fallback;
+}
+
+async function enviarVentaCola(
+  reg: RegistroColaEnvio,
+  corteEn: string
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const { venta, items, movimientos } = await leerDatosLocalesVenta(reg.venta_id);
+  if (!venta) {
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  const corteMs = Date.parse(corteEn);
+  const ventaMs = Date.parse(venta.creado_en);
+  if (Number.isFinite(corteMs) && Number.isFinite(ventaMs) && ventaMs <= corteMs) {
+    await quitarRegistroColaEnvio(reg.clave);
+    await quitarRegistroColaEnvio(claveCola('anular', reg.venta_id));
+    return 'SALTADA';
+  }
+
+  const precioUnitarioPorProducto = new Map<string, number>();
+  for (const vi of items) {
+    if (!precioUnitarioPorProducto.has(vi.producto_id)) {
+      precioUnitarioPorProducto.set(vi.producto_id, vi.precio_unitario_centavos);
+    }
+  }
+
+  const movsVenta = movimientos.filter((m) => m.tipo === 'VENTA' && m.venta_id === venta.id);
+  if (movsVenta.length > 50) {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      estado: 'rechazada',
+      error: 'Venta demasiado grande para enviar',
+      intentos: reg.intentos + 1,
+    });
+    return 'RECHAZADA';
+  }
+
+  const payload = {
+    id: venta.id,
+    creado_en: venta.creado_en,
+    moneda_principal_cobro: venta.moneda_principal_cobro,
+    es_pago_mixto: venta.es_pago_mixto,
+    tasas_snapshot: venta.tasas_snapshot,
+    total_cup_centavos: venta.total_cup_centavos,
+    vuelto: venta.vuelto ?? null,
+    pagos: venta.pagos.map((p) => ({
+      id: p.id,
+      forma_pago: p.forma_pago,
+      moneda: p.moneda,
+      importe_recibido_centavos: p.importe_recibido_centavos,
+      tasa_usada_cup_centavos: p.tasa_usada_cup_centavos,
+      equivalente_cup_centavos: p.equivalente_cup_centavos,
+    })),
+    items: movsVenta.map((mov) => ({
+      producto_id: mov.producto_id,
+      cantidad_milesimas: mov.cantidad_milesimas,
+      lote: mov.lote,
+      moneda_precio_snapshot: mov.moneda,
+      subtotal_cup_centavos: mov.importe_cup_centavos,
+      precio_unitario_centavos: precioUnitarioPorProducto.get(mov.producto_id) ?? 0,
+    })),
+  };
+
+  try {
+    const resp = await apiFetch('/ventas', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para enviar las ventas pendientes');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 400 || resp.status === 409) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(
+        body,
+        resp.status === 409 ? 'Conflicto al registrar la venta en el servidor.' : 'Venta rechazada por el servidor.'
+      );
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    const body = (await resp.json().catch(() => null)) as {
+      id?: unknown;
+      folio?: unknown;
+      total?: unknown;
+      duplicada?: unknown;
+    } | null;
+
+    if (body && typeof body.folio === 'number' && Number.isFinite(body.folio)) {
+      await guardarFolioServidor(venta.id, Math.trunc(body.folio));
+    }
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
+async function enviarAnulacionCola(
+  reg: RegistroColaEnvio
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const ventaPendiente = await leerRegistroColaEnvio(claveCola('venta', reg.venta_id));
+  if (ventaPendiente) {
+    // La venta aún no se ha enviado con éxito; se mantiene en pausa hasta que salga primero
+    return 'SALTADA';
+  }
+
+  const folioServidor = await leerFolioServidor(reg.venta_id);
+  if (folioServidor === null) {
+    // Nunca existió en el servidor (p. ej. anterior al corte); no se envía anulación
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  let motivo = reg.motivo?.trim() ?? '';
+  if (!motivo) {
+    const { venta } = await leerDatosLocalesVenta(reg.venta_id);
+    motivo = venta?.anulacion?.motivo?.trim() || 'Anulada por el dueño';
+  }
+
+  try {
+    const resp = await apiFetch(`/ventas/${encodeURIComponent(reg.venta_id)}/anular`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ motivo }),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para enviar las ventas pendientes');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 409) {
+      // Ya estaba anulado en el servidor: cuenta como éxito
+      await quitarRegistroColaEnvio(reg.clave);
+      return 'ENVIADA';
+    }
+
+    if (resp.status === 400 || resp.status === 403 || resp.status === 404) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(body, 'No se pudo anular la venta en el servidor.');
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
+async function procesarColaEnvio(): Promise<{
+  huboCambiosLocales: boolean;
+  noAutorizado: boolean;
+}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { huboCambiosLocales: false, noAutorizado: false };
+  }
+  if (!leerSesionServidor()?.token) {
+    return { huboCambiosLocales: false, noAutorizado: false };
+  }
+
+  const corteRes = await verificarOCrearCorteDesdeStockSiFalta();
+  if (corteRes.noAutorizado) {
+    return { huboCambiosLocales: false, noAutorizado: true };
+  }
+  if (!corteRes.corteEn) {
+    return { huboCambiosLocales: false, noAutorizado: false };
+  }
+
+  const cola = await listarColaEnvio();
+  const pendientes = cola.filter((r) => r.estado === 'pendiente');
+  let huboCambiosLocales = false;
+
+  for (const reg of pendientes) {
+    if (reg.tipo === 'venta') {
+      const res = await enviarVentaCola(reg, corteRes.corteEn);
+      if (res === 'NO_AUTORIZADO') {
+        return { huboCambiosLocales, noAutorizado: true };
+      }
+      if (res === 'REINTENTAR') {
+        break;
+      }
+      if (res === 'ENVIADA') {
+        huboCambiosLocales = true;
+      }
+    } else {
+      const res = await enviarAnulacionCola(reg);
+      if (res === 'NO_AUTORIZADO') {
+        return { huboCambiosLocales, noAutorizado: true };
+      }
+      if (res === 'REINTENTAR') {
+        break;
+      }
+      if (res === 'ENVIADA') {
+        huboCambiosLocales = true;
+      }
+    }
+  }
+
+  return { huboCambiosLocales, noAutorizado: false };
+}
+
+export async function reintentarVentaRechazada(clave: string): Promise<void> {
+  const reg = await leerRegistroColaEnvio(clave);
+  if (!reg) return;
+
+  await guardarRegistroColaEnvio({
+    ...reg,
+    estado: 'pendiente',
+    error: null,
+  });
+  await emitirEstadoSync();
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  if (!leerSesionServidor()?.token) return;
+
+  await (colaPush = colaPush
+    .catch(() => undefined)
+    .then(async () => {
+      encolandoSync = true;
+      await emitirEstadoSync();
+      let huboCambios = false;
+      try {
+        const res = await procesarColaEnvio();
+        huboCambios = res.huboCambiosLocales;
+      } finally {
+        encolandoSync = false;
+        await emitirEstadoSync();
+        if (huboCambios) {
+          emitirDatosActualizados();
+        }
+      }
+    }));
+}
+
 async function bajarCambiosDelServidor(): Promise<{
   ok: boolean;
   noAutorizado: boolean;
@@ -945,6 +1603,10 @@ export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<
 
         const pullRes = await bajarCambiosDelServidor();
         if (pullRes.huboCambiosLocales) huboCambiosTotales = true;
+        if (pullRes.noAutorizado) return;
+
+        const ventasRes = await procesarColaEnvio();
+        if (ventasRes.huboCambiosLocales) huboCambiosTotales = true;
       } finally {
         sincronizandoAhora = false;
         await emitirEstadoSync();
@@ -958,13 +1620,116 @@ export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<
 }
 
 export async function notificarCambioLocalSync(params: {
-  tipo: TipoDocSync;
+  tipo: TipoDocSync | TipoColaEnvio;
   ids: string[];
+  motivo?: string;
   usuario?: UsuarioSesion | null;
 }): Promise<void> {
-  if (!puedeUsuarioSubir(params.usuario)) return;
   const idsUnicos = Array.from(new Set(params.ids.filter(Boolean)));
   if (idsUnicos.length === 0) return;
+
+  if (params.tipo === 'venta') {
+    if (!params.usuario && !leerSesionServidor()?.token) return;
+    const corteEn = await leerCorteEn();
+    const corteMs = corteEn ? Date.parse(corteEn) : NaN;
+
+    let huboEncolado = false;
+    for (const ventaId of idsUnicos) {
+      const { venta } = await leerDatosLocalesVenta(ventaId);
+      if (!venta) continue;
+      if (Number.isFinite(corteMs) && Date.parse(venta.creado_en) <= corteMs) {
+        continue;
+      }
+      await guardarRegistroColaEnvio({
+        clave: claveCola('venta', ventaId),
+        tipo: 'venta',
+        venta_id: ventaId,
+        creado_en: venta.creado_en,
+        estado: 'pendiente',
+        error: null,
+        intentos: 0,
+      });
+      huboEncolado = true;
+    }
+
+    if (!huboEncolado) return;
+    await emitirEstadoSync();
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (!leerSesionServidor()?.token) return;
+
+    colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio();
+          huboCambios = res.huboCambiosLocales;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      });
+    return;
+  }
+
+  if (params.tipo === 'anular') {
+    if (!params.usuario && !leerSesionServidor()?.token) return;
+
+    let huboEncolado = false;
+    for (const ventaId of idsUnicos) {
+      const [folioServidor, ventaEnCola] = await Promise.all([
+        leerFolioServidor(ventaId),
+        leerRegistroColaEnvio(claveCola('venta', ventaId)),
+      ]);
+      if (folioServidor === null && !ventaEnCola) {
+        continue;
+      }
+      await guardarRegistroColaEnvio({
+        clave: claveCola('anular', ventaId),
+        tipo: 'anular',
+        venta_id: ventaId,
+        creado_en: new Date().toISOString(),
+        estado: 'pendiente',
+        error: null,
+        intentos: 0,
+        motivo: params.motivo,
+      });
+      huboEncolado = true;
+    }
+
+    if (!huboEncolado) return;
+    await emitirEstadoSync();
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (!leerSesionServidor()?.token) return;
+
+    colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio();
+          huboCambios = res.huboCambiosLocales;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      });
+    return;
+  }
+
+  if (!puedeUsuarioSubir(params.usuario)) return;
 
   await encolarPendientes(params.tipo, idsUnicos);
   await emitirEstadoSync();
@@ -1073,6 +1838,145 @@ export async function subirCatalogoInicial(
     if (huboActualizacionDesdeServidor) {
       emitirDatosActualizados();
     }
+  }
+
+  return { total, subidos, yaExistian, errores };
+}
+
+export async function subirInventarioInicial(
+  usuario: UsuarioSesion,
+  onProgreso?: (progreso: ProgresoSubidaCatalogo) => void
+): Promise<ResultadoSubidaCatalogo> {
+  if (usuario.rol !== 'DUENO') {
+    throw new Error('Solo el Dueño puede subir el inventario inicial.');
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('Necesitas conexión a internet para subir el inventario inicial.');
+  }
+  if (!leerSesionServidor()?.token) {
+    throw new Error('Tu sesión expiró. Vuelve a entrar.');
+  }
+
+  const db = await abrirDB();
+  const tx = db.transaction([APP_STORE_PRODUCTOS, APP_STORE_MOVIMIENTOS_INVENTARIO], 'readonly');
+  const [productos, movimientos] = await Promise.all([
+    reqToPromise<Producto[]>(tx.objectStore(APP_STORE_PRODUCTOS).getAll()),
+    reqToPromise<MovimientoInventario[]>(
+      tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO).getAll()
+    ),
+  ]);
+
+  const nombreProductoPorId = new Map(productos.map((p) => [p.id, p.nombre]));
+  const lotesMapa = calcularLotesPorProducto(movimientos);
+  const lotesPositivos: Array<{
+    producto_id: string;
+    lote: string;
+    cantidad_milesimas: number;
+    fecha_vencimiento: string | null;
+    nombreDisplay: string;
+  }> = [];
+
+  for (const [productoId, lotes] of lotesMapa.entries()) {
+    const nombre = nombreProductoPorId.get(productoId) ?? productoId;
+    for (const lote of lotes) {
+      if (lote.cantidad_milesimas > 0) {
+        lotesPositivos.push({
+          producto_id: lote.producto_id,
+          lote: lote.lote,
+          cantidad_milesimas: lote.cantidad_milesimas,
+          fecha_vencimiento: lote.fecha_vencimiento,
+          nombreDisplay: `${nombre} (${lote.lote})`,
+        });
+      }
+    }
+  }
+
+  const total = lotesPositivos.length;
+  let subidos = 0;
+  let yaExistian = 0;
+  let errores = 0;
+
+  await colaPush.catch(() => undefined);
+
+  sincronizandoAhora = true;
+  await emitirEstadoSync();
+
+  try {
+    for (let i = 0; i < lotesPositivos.length; i++) {
+      const item = lotesPositivos[i];
+      onProgreso?.({
+        actual: i + 1,
+        total,
+        nombreActual: item.nombreDisplay,
+      });
+
+      const hash = await sha256Hex(`${item.producto_id}|${item.lote}`);
+      const movId = `ini-${hash.slice(0, 40)}`;
+      const ahoraIso = new Date().toISOString();
+
+      try {
+        const resp = await apiFetch('/movimientos', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            id: movId,
+            tipo: 'ENTRADA',
+            producto_id: item.producto_id,
+            cantidad_milesimas: item.cantidad_milesimas,
+            lote: item.lote,
+            fecha_vencimiento: item.fecha_vencimiento ?? null,
+            moneda: 'CUP',
+            importe_centavos: 0,
+            nota: 'Inventario inicial',
+            creado_en: ahoraIso,
+          }),
+        });
+
+        if (resp.status === 401) {
+          throw new Error('Tu sesión expiró. Vuelve a entrar.');
+        }
+        if (resp.status === 403) {
+          throw new Error('No tienes permiso para subir el inventario inicial.');
+        }
+        if (resp.status === 409) {
+          yaExistian++;
+          continue;
+        }
+        if (!resp.ok) {
+          errores++;
+          continue;
+        }
+
+        const body = (await resp.json().catch(() => null)) as {
+          duplicado?: unknown;
+          duplicada?: unknown;
+        } | null;
+        if (body && (body.duplicado === true || body.duplicada === true)) {
+          yaExistian++;
+        } else {
+          subidos++;
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (err.message.includes('sesión') || err.message.includes('permiso'))
+        ) {
+          throw err;
+        }
+        errores++;
+      }
+    }
+
+    if (errores === 0) {
+      await guardarCorteEn(new Date().toISOString());
+      await marcarInventarioInicialSubido();
+      emitirDatosActualizados();
+    }
+  } finally {
+    sincronizandoAhora = false;
+    await emitirEstadoSync();
   }
 
   return { total, subidos, yaExistian, errores };

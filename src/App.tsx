@@ -48,6 +48,7 @@ import {
 } from './lib/eltoque';
 import { borrarSesionServidor, suscribirSesionExpirada } from './lib/servidor';
 import {
+  leerFoliosServidorMapa,
   sincronizarConServidor,
   suscribirAvisosSync,
   suscribirDatosActualizadosSync,
@@ -98,8 +99,11 @@ export default function App() {
   const [syncEstado, setSyncEstado] = useState<EstadoSync>({
     sincronizando: false,
     pendientes: 0,
+    ventasPendientes: 0,
+    ventasRechazadas: 0,
     ultimaBajadaEn: null,
   });
+  const [foliosServidor, setFoliosServidor] = useState<Record<string, number>>({});
   const [avisoSync, setAvisoSync] = useState<AvisoSync | null>(null);
 
   const estadoRef = useRef<SnapshotEstadoApp | null>(null);
@@ -166,12 +170,14 @@ export default function App() {
 
   const refrescarEstado = useCallback(async () => {
     try {
-      const [snap, hist] = await Promise.all([
+      const [snap, hist, foliosMap] = await Promise.all([
         cargarEstadoCompleto(),
         cargarHistorialCambios().catch(() => [] as CambioHistorial[]),
+        leerFoliosServidorMapa(),
       ]);
       setEstado(snap);
       setHistorialCambios(hist);
+      setFoliosServidor(foliosMap);
       setAhoraMs(Date.now());
       setErrorCarga(null);
     } catch (err) {
@@ -365,10 +371,24 @@ export default function App() {
 
   const esDueno = usuario.rol === 'DUENO';
   const puedeEditarTasas = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
+  const partesPendientes: string[] = [];
+  if (syncEstado.pendientes > 0) {
+    partesPendientes.push(
+      `${syncEstado.pendientes} ${syncEstado.pendientes === 1 ? 'cambio' : 'cambios'}`
+    );
+  }
+  if (syncEstado.ventasPendientes > 0) {
+    partesPendientes.push(
+      `${syncEstado.ventasPendientes} ${syncEstado.ventasPendientes === 1 ? 'venta' : 'ventas'}`
+    );
+  }
+  const hayPendientesSync = partesPendientes.length > 0;
   const textoIndicadorSync = !isOnline
-    ? 'Sin conexión'
-    : syncEstado.pendientes > 0
-      ? `Pendiente: ${syncEstado.pendientes} ${syncEstado.pendientes === 1 ? 'cambio' : 'cambios'}`
+    ? hayPendientesSync
+      ? `Sin conexión (${partesPendientes.join(', ')})`
+      : 'Sin conexión'
+    : hayPendientesSync
+      ? `Pendiente: ${partesPendientes.join(', ')}`
       : syncEstado.ultimaBajadaEn
         ? `Sincronizado ${formatearHoraSync(syncEstado.ultimaBajadaEn)}`
         : syncEstado.sincronizando
@@ -390,7 +410,7 @@ export default function App() {
           </div>
           <span
             className={`text-[11px] leading-tight truncate ${
-              !isOnline || syncEstado.pendientes > 0
+              !isOnline || hayPendientesSync
                 ? 'text-amber-700 dark:text-amber-400 font-semibold'
                 : 'text-emerald-700 dark:text-emerald-400 font-medium'
             }`}
@@ -588,6 +608,7 @@ export default function App() {
                 ventas={estado.ventas}
                 ventaItems={estado.ventaItems}
                 movimientosCaja={estado.movimientosCaja}
+                foliosServidor={foliosServidor}
                 usuario={usuario}
                 onRefrescar={refrescarEstado}
               />

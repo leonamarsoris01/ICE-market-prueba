@@ -22,6 +22,7 @@ interface HistorialVentasViewProps {
   ventas: Venta[];
   ventaItems: VentaItem[];
   movimientosCaja: MovimientoCaja[];
+  foliosServidor?: Record<string, number>;
   usuario: UsuarioSesion;
   onRefrescar: () => Promise<void>;
 }
@@ -30,6 +31,7 @@ export const HistorialVentasView: React.FC<HistorialVentasViewProps> = ({
   ventas,
   ventaItems,
   movimientosCaja,
+  foliosServidor,
   usuario,
   onRefrescar,
 }) => {
@@ -449,8 +451,13 @@ export const HistorialVentasView: React.FC<HistorialVentasViewProps> = ({
                   className="w-full p-3.5 text-left flex items-center justify-between gap-3 min-h-[64px]"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900 dark:text-white">
                       <span className="tabular-nums">Venta #{v.folio}</span>
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                        {foliosServidor?.[v.id] !== undefined
+                          ? `· Servidor #${foliosServidor[v.id]}`
+                          : '· Pendiente de envío'}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{v.hora}</span>
                       {v.es_pago_mixto && (
