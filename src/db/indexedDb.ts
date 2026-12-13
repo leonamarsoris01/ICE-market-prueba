@@ -86,7 +86,7 @@ export const DEMO_PRODUCT_IDS: ReadonlySet<string> = new Set([
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 export type HandlerCambioSync = (params: {
-  tipo: 'config' | 'producto' | 'venta' | 'anular';
+  tipo: 'config' | 'producto' | 'venta' | 'anular' | 'mov' | 'anular_mov';
   ids: string[];
   motivo?: string;
   usuario?: UsuarioSesion | null;
@@ -99,7 +99,7 @@ export function registrarHandlerCambioSync(handler: HandlerCambioSync): void {
 }
 
 async function notificarCambioSync(params: {
-  tipo: 'config' | 'producto' | 'venta' | 'anular';
+  tipo: 'config' | 'producto' | 'venta' | 'anular' | 'mov' | 'anular_mov';
   ids: string[];
   motivo?: string;
   usuario?: UsuarioSesion | null;
@@ -1232,8 +1232,10 @@ export async function registrarMovimientoInventario(params: {
   const importe = Math.trunc(params.importeCentavos);
   const importeCup = convertirACupCentavos(importe, params.moneda, config.tasas_actuales);
 
+  const movId = generarId();
+
   tx.objectStore(STORES.MOVIMIENTOS_INVENTARIO).put({
-    id: generarId(),
+    id: movId,
     tipo: params.tipo,
     signo,
     producto_id: prod.id,
@@ -1260,6 +1262,11 @@ export async function registrarMovimientoInventario(params: {
   } satisfies MovimientoInventario);
 
   await txDone(tx);
+  await notificarCambioSync({
+    tipo: 'mov',
+    ids: [movId],
+    usuario: params.usuario,
+  });
 }
 
 export async function anularMovimientoInventario(params: {
@@ -1298,6 +1305,14 @@ export async function anularMovimientoInventario(params: {
   });
 
   await txDone(tx);
+  if (mov.tipo !== 'VENTA' && mov.tipo !== 'REINGRESO_ANULACION') {
+    await notificarCambioSync({
+      tipo: 'anular_mov',
+      ids: [mov.id],
+      motivo: motivoLimpio,
+      usuario: params.usuario,
+    });
+  }
 }
 
 export async function registrarConteoFisico(params: {
@@ -1399,6 +1414,13 @@ export async function registrarConteoFisico(params: {
 
   tx.objectStore(STORES.CONTEOS_FISICOS).put(conteo);
   await txDone(tx);
+  if (movimientoAjusteId) {
+    await notificarCambioSync({
+      tipo: 'mov',
+      ids: [movimientoAjusteId],
+      usuario: params.usuario,
+    });
+  }
   return conteo;
 }
 

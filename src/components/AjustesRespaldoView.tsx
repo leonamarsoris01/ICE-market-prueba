@@ -53,16 +53,16 @@ import {
 } from '../lib/preciosSugeridos';
 import {
   leerEstadoAjustesSync,
-  listarVentasRechazadas,
-  reintentarVentaRechazada,
+  listarEnviosRechazados,
+  reintentarEnvioRechazado,
   subirCatalogoInicial,
   subirInventarioInicial,
   suscribirDatosActualizadosSync,
   suscribirEstadoSync,
+  type EnvioRechazadoInfo,
   type EstadoAjustesSync,
   type ProgresoSubidaCatalogo,
   type ResultadoSubidaCatalogo,
-  type VentaRechazadaInfo,
 } from '../lib/sincronizacion';
 import {
   MONEDAS,
@@ -253,19 +253,19 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     corte_en: null,
     inventario_inicial_subido: false,
   });
-  const [ventasRechazadas, setVentasRechazadas] = useState<VentaRechazadaInfo[]>([]);
+  const [enviosRechazados, setEnviosRechazados] = useState<EnvioRechazadoInfo[]>([]);
   const [reintentandoClave, setReintentandoClave] = useState<string | null>(null);
 
   useEffect(() => {
     let activo = true;
     const cargarSyncExtra = async () => {
-      const [ajustes, rechazadas] = await Promise.all([
+      const [ajustes, rechazados] = await Promise.all([
         leerEstadoAjustesSync(),
-        listarVentasRechazadas(),
+        listarEnviosRechazados(),
       ]);
       if (!activo) return;
       setEstadoAjustesSync(ajustes);
-      setVentasRechazadas(rechazadas);
+      setEnviosRechazados(rechazados);
     };
     void cargarSyncExtra();
     const unsubEstado = suscribirEstadoSync(() => {
@@ -810,16 +810,16 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     }
   };
 
-  const manejarReintentarVenta = async (clave: string) => {
+  const manejarReintentarEnvio = async (clave: string) => {
     setReintentandoClave(clave);
     setMensaje(null);
     try {
-      await reintentarVentaRechazada(clave);
-      const rechazadas = await listarVentasRechazadas();
-      setVentasRechazadas(rechazadas);
+      await reintentarEnvioRechazado(clave);
+      const rechazados = await listarEnviosRechazados();
+      setEnviosRechazados(rechazados);
       await onRefrescar();
-      const sigueRechazada = rechazadas.some((r) => r.clave === clave);
-      if (!sigueRechazada) {
+      const sigueRechazado = rechazados.some((r) => r.clave === clave);
+      if (!sigueRechazado) {
         mostrarOk('Reintento enviado al servidor.');
       }
     } catch (err) {
@@ -1264,14 +1264,14 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         </section>
       )}
 
-      {/* Ventas con problema de envío */}
-      {ventasRechazadas.length > 0 && (
+      {/* Envíos con problema */}
+      {enviosRechazados.length > 0 && (
         <section className="rounded-2xl border border-red-200 dark:border-red-900 bg-white dark:bg-slate-900 p-4 space-y-3">
           <div className="flex items-start gap-2">
             <AlertTriangle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Ventas con problema de envío ({ventasRechazadas.length})
+                Envíos con problema ({enviosRechazados.length})
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Estas operaciones siguen guardadas en el teléfono, pero el servidor las rechazó.
@@ -1280,15 +1280,14 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </div>
 
           <div className="space-y-2">
-            {ventasRechazadas.map((item) => (
+            {enviosRechazados.map((item) => (
               <div
                 key={item.clave}
                 className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
               >
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
-                    {item.tipo === 'anular' ? 'Anulación · ' : ''}
-                    {item.folio_local !== null ? `Venta #${item.folio_local}` : item.venta_id}
+                    {item.titulo}
                   </p>
                   <p className="text-xs text-red-700 dark:text-red-300 break-words mt-0.5">
                     {item.error}
@@ -1297,7 +1296,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
                 <button
                   type="button"
                   disabled={procesando || reintentandoClave === item.clave}
-                  onClick={() => void manejarReintentarVenta(item.clave)}
+                  onClick={() => void manejarReintentarEnvio(item.clave)}
                   className="min-h-[40px] px-3 rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
                 >
                   <RefreshCw

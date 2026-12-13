@@ -15,13 +15,14 @@ import type {
 } from '../types/modelo';
 
 export const SYNC_DB_NAME = 'ice_market_sync';
-export const SYNC_DB_VERSION = 2;
+export const SYNC_DB_VERSION = 3;
 
 const STORE_VERSIONES = 'versiones';
 const STORE_PENDIENTES = 'pendientes';
 const STORE_COLA_ENVIO = 'cola_envio';
 const STORE_FOLIOS_SERVIDOR = 'folios_servidor';
 const STORE_AJUSTES = 'ajustes';
+const STORE_ALERTAS_SERVIDOR = 'alertas_servidor';
 
 const STORAGE_ULTIMA_BAJADA_KEY = 'ice_sync_ultima_bajada_v1';
 
@@ -35,7 +36,7 @@ const AJUSTE_CORTE_EN = 'corte_en';
 const AJUSTE_INVENTARIO_INICIAL_SUBIDO = 'inventario_inicial_subido';
 
 export type TipoDocSync = 'config' | 'producto';
-export type TipoColaEnvio = 'venta' | 'anular';
+export type TipoColaEnvio = 'venta' | 'anular' | 'mov' | 'anular_mov';
 export type EstadoColaEnvio = 'pendiente' | 'rechazada';
 
 export interface RegistroVersionSync {
@@ -58,6 +59,7 @@ export interface RegistroColaEnvio {
   clave: string;
   tipo: TipoColaEnvio;
   venta_id: string;
+  mov_id?: string;
   creado_en: string;
   estado: EstadoColaEnvio;
   error: string | null;
@@ -71,6 +73,12 @@ export interface RegistroFolioServidor {
   actualizado_en: string;
 }
 
+export interface RegistroAlertasServidor {
+  id: string;
+  alertas: unknown[];
+  actualizado_en: string;
+}
+
 interface RegistroAjusteSync {
   clave: string;
   valor: string | boolean;
@@ -80,15 +88,16 @@ export interface EstadoSync {
   sincronizando: boolean;
   pendientes: number;
   ventasPendientes: number;
-  ventasRechazadas: number;
+  movimientosPendientes: number;
+  enviosRechazados: number;
   ultimaBajadaEn: string | null;
 }
 
-export interface VentaRechazadaInfo {
+export interface EnvioRechazadoInfo {
   clave: string;
   tipo: TipoColaEnvio;
-  venta_id: string;
-  folio_local: number | null;
+  entidad_id: string;
+  titulo: string;
   error: string;
   creado_en: string;
 }
@@ -191,6 +200,9 @@ function abrirSyncDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_AJUSTES)) {
         db.createObjectStore(STORE_AJUSTES, { keyPath: 'clave' });
       }
+      if (!db.objectStoreNames.contains(STORE_ALERTAS_SERVIDOR)) {
+        db.createObjectStore(STORE_ALERTAS_SERVIDOR, { keyPath: 'id' });
+      }
     };
 
     req.onsuccess = () => resolve(req.result);
@@ -289,7 +301,7 @@ async function leerCorteEn(): Promise<string | null> {
   return Number.isFinite(Date.parse(reg.valor)) ? reg.valor : null;
 }
 
-async function depurarVentasAnterioresACorte(corteEn: string): Promise<void> {
+async function depurarColaAnteriorACorte(corteEn: string): Promise<void> {
   const corteMs = Date.parse(corteEn);
   if (!Number.isFinite(corteMs)) return;
 
@@ -300,24 +312,53 @@ async function depurarVentasAnterioresACorte(corteEn: string): Promise<void> {
   );
   if (items.length === 0) return;
 
-  const dbApp = await abrirDB();
-  const txVentas = dbApp.transaction([APP_STORE_VENTAS], 'readonly');
-  const ventasStore = txVentas.objectStore(APP_STORE_VENTAS);
-
-  const ventasIds = Array.from(new Set(items.map((i) => i.venta_id)));
-  const ventas = await Promise.all(
-    ventasIds.map((vid) => reqToPromise<Venta | undefined>(ventasStore.get(vid)))
+  const ventasIds = Array.from(
+    new Set(items.filter((i) => i.tipo === 'venta' || i.tipo === 'anular').map((i) => i.venta_id))
   );
+  const movIds = Array.from(
+    new Set(
+      items
+        .filter((i) => i.tipo === 'mov' || i.tipo === 'anular_mov')
+        .map((i) => i.mov_id ?? i.venta_id)
+    )
+  );
+
+  const dbApp = await abrirDB();
+  const txApp = dbApp.transaction(
+    [APP_STORE_VENTAS, APP_STORE_MOVIMIENTOS_INVENTARIO],
+    'readonly'
+  );
+  const ventasStore = txApp.objectStore(APP_STORE_VENTAS);
+  const movsStore = txApp.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO);
+
+  const [ventas, movs] = await Promise.all([
+    Promise.all(ventasIds.map((vid) => reqToPromise<Venta | undefined>(ventasStore.get(vid)))),
+    Promise.all(
+      movIds.map((mid) => reqToPromise<MovimientoInventario | undefined>(movsStore.get(mid)))
+    ),
+  ]);
+
   const ventaPorId = new Map<string, Venta>();
   for (let i = 0; i < ventasIds.length; i++) {
     const v = ventas[i];
     if (v) ventaPorId.set(ventasIds[i], v);
   }
+  const movPorId = new Map<string, MovimientoInventario>();
+  for (let i = 0; i < movIds.length; i++) {
+    const m = movs[i];
+    if (m) movPorId.set(movIds[i], m);
+  }
 
   const clavesABorrar: string[] = [];
   for (const item of items) {
-    const venta = ventaPorId.get(item.venta_id);
-    const fechaMs = venta ? Date.parse(venta.creado_en) : Date.parse(item.creado_en);
+    let fechaMs = Date.parse(item.creado_en);
+    if (item.tipo === 'venta' || item.tipo === 'anular') {
+      const venta = ventaPorId.get(item.venta_id);
+      if (venta) fechaMs = Date.parse(venta.creado_en);
+    } else {
+      const mov = movPorId.get(item.mov_id ?? item.venta_id);
+      if (mov) fechaMs = Date.parse(mov.creado_en);
+    }
     if (Number.isFinite(fechaMs) && fechaMs <= corteMs) {
       clavesABorrar.push(item.clave);
     }
@@ -341,7 +382,7 @@ async function guardarCorteEn(iso: string): Promise<void> {
     valor: iso,
   } satisfies RegistroAjusteSync);
   await txDone(tx);
-  await depurarVentasAnterioresACorte(iso);
+  await depurarColaAnteriorACorte(iso);
 }
 
 async function marcarInventarioInicialSubido(): Promise<void> {
@@ -391,6 +432,17 @@ async function guardarFolioServidor(ventaId: string, folio: number): Promise<voi
   await txDone(tx);
 }
 
+async function guardarAlertasServidor(movId: string, alertas: unknown[]): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_ALERTAS_SERVIDOR], 'readwrite');
+  tx.objectStore(STORE_ALERTAS_SERVIDOR).put({
+    id: movId,
+    alertas,
+    actualizado_en: new Date().toISOString(),
+  } satisfies RegistroAlertasServidor);
+  await txDone(tx);
+}
+
 export async function leerFoliosServidorMapa(): Promise<Record<string, number>> {
   try {
     const db = await abrirSyncDB();
@@ -433,6 +485,13 @@ async function quitarRegistroColaEnvio(clave: string): Promise<void> {
   await txDone(tx);
 }
 
+const ORDEN_TIPO_COLA: Record<TipoColaEnvio, number> = {
+  venta: 0,
+  mov: 1,
+  anular: 2,
+  anular_mov: 3,
+};
+
 async function listarColaEnvio(): Promise<RegistroColaEnvio[]> {
   const db = await abrirSyncDB();
   const tx = db.transaction([STORE_COLA_ENVIO], 'readonly');
@@ -442,49 +501,95 @@ async function listarColaEnvio(): Promise<RegistroColaEnvio[]> {
   return lista.sort((a, b) => {
     const cmp = a.creado_en.localeCompare(b.creado_en);
     if (cmp !== 0) return cmp;
-    if (a.venta_id === b.venta_id && a.tipo !== b.tipo) {
-      return a.tipo === 'venta' ? -1 : 1;
-    }
+    const ord = ORDEN_TIPO_COLA[a.tipo] - ORDEN_TIPO_COLA[b.tipo];
+    if (ord !== 0) return ord;
     return a.clave.localeCompare(b.clave);
   });
 }
 
-async function contarColaEnvioPorEstado(): Promise<{ pendientes: number; rechazadas: number }> {
+async function contarColaEnvioPorEstado(): Promise<{
+  ventasPendientes: number;
+  movimientosPendientes: number;
+  rechazadas: number;
+}> {
   const db = await abrirSyncDB();
   const tx = db.transaction([STORE_COLA_ENVIO], 'readonly');
   const lista = await reqToPromise<RegistroColaEnvio[]>(
     tx.objectStore(STORE_COLA_ENVIO).getAll()
   );
-  let pendientes = 0;
+  let ventasPendientes = 0;
+  let movimientosPendientes = 0;
   let rechazadas = 0;
   for (const r of lista) {
     if (r.estado === 'rechazada') {
       rechazadas++;
+    } else if (r.tipo === 'mov' || r.tipo === 'anular_mov') {
+      movimientosPendientes++;
     } else {
-      pendientes++;
+      ventasPendientes++;
     }
   }
-  return { pendientes, rechazadas };
+  return { ventasPendientes, movimientosPendientes, rechazadas };
 }
 
-export async function listarVentasRechazadas(): Promise<VentaRechazadaInfo[]> {
+function etiquetaTipoMovimientoSync(tipo: MovimientoInventario['tipo']): string {
+  switch (tipo) {
+    case 'ENTRADA':
+      return 'Entrada';
+    case 'MERMA':
+      return 'Merma';
+    case 'CONSUMO_PROPIO':
+      return 'Consumo propio';
+    case 'AJUSTE_CONTEO':
+      return 'Ajuste por conteo';
+    case 'VENTA':
+      return 'Venta';
+    case 'REINGRESO_ANULACION':
+      return 'Reingreso por anulación';
+  }
+}
+
+export async function listarEnviosRechazados(): Promise<EnvioRechazadoInfo[]> {
   try {
     const cola = await listarColaEnvio();
-    const rechazadas = cola.filter((r) => r.estado === 'rechazada');
-    if (rechazadas.length === 0) return [];
+    const rechazados = cola.filter((r) => r.estado === 'rechazada');
+    if (rechazados.length === 0) return [];
 
     const dbApp = await abrirDB();
-    const tx = dbApp.transaction([APP_STORE_VENTAS], 'readonly');
-    const store = tx.objectStore(APP_STORE_VENTAS);
-    const ventas = await Promise.all(
-      rechazadas.map((r) => reqToPromise<Venta | undefined>(store.get(r.venta_id)))
+    const tx = dbApp.transaction(
+      [APP_STORE_VENTAS, APP_STORE_MOVIMIENTOS_INVENTARIO],
+      'readonly'
+    );
+    const ventasStore = tx.objectStore(APP_STORE_VENTAS);
+    const movsStore = tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO);
+
+    const detalles = await Promise.all(
+      rechazados.map(async (r) => {
+        if (r.tipo === 'venta' || r.tipo === 'anular') {
+          const v = await reqToPromise<Venta | undefined>(ventasStore.get(r.venta_id));
+          const base = v ? `Venta #${v.folio}` : r.venta_id;
+          return {
+            entidadId: r.venta_id,
+            titulo: r.tipo === 'anular' ? `Anulación · ${base}` : base,
+          };
+        }
+        const movId = r.mov_id ?? r.venta_id;
+        const m = await reqToPromise<MovimientoInventario | undefined>(movsStore.get(movId));
+        const base = m
+          ? `${etiquetaTipoMovimientoSync(m.tipo)} · ${m.producto_nombre_snapshot} (${m.fecha} ${m.hora})`
+          : `Movimiento ${movId}`;
+        return {
+          entidadId: movId,
+          titulo: r.tipo === 'anular_mov' ? `Anulación · ${base}` : base,
+        };
+      })
     );
 
-    return rechazadas.map((r, idx) => ({
+    return rechazados.map((r, idx) => ({
       clave: r.clave,
       tipo: r.tipo,
-      venta_id: r.venta_id,
-      folio_local: ventas[idx]?.folio ?? null,
+      entidad_id: detalles[idx].entidadId,
+      titulo: detalles[idx].titulo,
       error: r.error ?? 'Error desconocido al enviar al servidor.',
       creado_en: r.creado_en,
     }));
@@ -496,13 +601,18 @@ export async function listarVentasRechazadas(): Promise<VentaRechazadaInfo[]> {
 export async function obtenerEstadoSync(): Promise<EstadoSync> {
   const [pendientes, colaConteo] = await Promise.all([
     contarPendientesSync().catch(() => 0),
-    contarColaEnvioPorEstado().catch(() => ({ pendientes: 0, rechazadas: 0 })),
+    contarColaEnvioPorEstado().catch(() => ({
+      ventasPendientes: 0,
+      movimientosPendientes: 0,
+      rechazadas: 0,
+    })),
   ]);
   return {
     sincronizando: sincronizandoAhora || encolandoSync,
     pendientes,
-    ventasPendientes: colaConteo.pendientes,
-    ventasRechazadas: colaConteo.rechazadas,
+    ventasPendientes: colaConteo.ventasPendientes,
+    movimientosPendientes: colaConteo.movimientosPendientes,
+    enviosRechazados: colaConteo.rechazadas,
     ultimaBajadaEn: leerUltimaBajadaEn(),
   };
 }
@@ -1141,6 +1251,40 @@ async function leerDatosLocalesVenta(ventaId: string): Promise<{
   };
 }
 
+async function leerMovimientoLocal(movId: string): Promise<MovimientoInventario | null> {
+  const db = await abrirDB();
+  const tx = db.transaction([APP_STORE_MOVIMIENTOS_INVENTARIO], 'readonly');
+  const mov = await reqToPromise<MovimientoInventario | undefined>(
+    tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO).get(movId)
+  );
+  return mov ?? null;
+}
+
+function esTipoMovimientoManualSincronizable(
+  tipo: MovimientoInventario['tipo']
+): tipo is 'ENTRADA' | 'MERMA' | 'CONSUMO_PROPIO' | 'AJUSTE_CONTEO' {
+  return (
+    tipo === 'ENTRADA' ||
+    tipo === 'MERMA' ||
+    tipo === 'CONSUMO_PROPIO' ||
+    tipo === 'AJUSTE_CONTEO'
+  );
+}
+
+function formatearNotaMovimiento(tipo: MovimientoInventario['tipo'], nota: string): string {
+  let texto = (nota ?? '').trim();
+  if (
+    (tipo === 'MERMA' || tipo === 'CONSUMO_PROPIO' || tipo === 'AJUSTE_CONTEO') &&
+    texto.length < 3
+  ) {
+    texto = texto ? `${tipo} ${texto}` : tipo;
+  }
+  if (texto.length > 200) {
+    texto = texto.slice(0, 200);
+  }
+  return texto;
+}
+
 function extraerMensajeErrorServidor(body: unknown, fallback: string): string {
   if (body && typeof body === 'object') {
     const obj = body as Record<string, unknown>;
@@ -1227,7 +1371,7 @@ async function enviarVentaCola(
       return 'NO_AUTORIZADO';
     }
 
-    if (resp.status === 400 || resp.status === 409) {
+    if (resp.status === 400 || resp.status === 403 || resp.status === 409) {
       const body = (await resp.json().catch(() => null)) as unknown;
       const msg = extraerMensajeErrorServidor(
         body,
@@ -1344,6 +1488,184 @@ async function enviarAnulacionCola(
   }
 }
 
+async function enviarMovimientoCola(
+  reg: RegistroColaEnvio,
+  corteEn: string
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const movId = reg.mov_id ?? reg.venta_id;
+  const mov = await leerMovimientoLocal(movId);
+  if (!mov || !esTipoMovimientoManualSincronizable(mov.tipo)) {
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  const corteMs = Date.parse(corteEn);
+  const movMs = Date.parse(mov.creado_en);
+  if (Number.isFinite(corteMs) && Number.isFinite(movMs) && movMs <= corteMs) {
+    await quitarRegistroColaEnvio(reg.clave);
+    await quitarRegistroColaEnvio(claveCola('anular_mov', movId));
+    return 'SALTADA';
+  }
+
+  const payload: Record<string, unknown> = {
+    id: mov.id,
+    tipo: mov.tipo,
+    producto_id: mov.producto_id,
+    cantidad_milesimas: mov.cantidad_milesimas,
+    lote: mov.lote,
+    fecha_vencimiento: mov.fecha_vencimiento ?? null,
+    moneda: mov.moneda,
+    importe_centavos: mov.importe_centavos,
+    tasa_usada_cup_centavos: mov.tasa_usada_cup_centavos,
+    nota: formatearNotaMovimiento(mov.tipo, mov.nota),
+    creado_en: mov.creado_en,
+  };
+  if (mov.tipo === 'AJUSTE_CONTEO') {
+    payload.signo = mov.signo;
+  }
+
+  try {
+    const resp = await apiFetch('/movimientos', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para enviar los envíos pendientes');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 400 || resp.status === 403 || resp.status === 409) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(
+        body,
+        resp.status === 409
+          ? 'Conflicto al registrar el movimiento en el servidor.'
+          : 'Movimiento rechazado por el servidor.'
+      );
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    const body = (await resp.json().catch(() => null)) as {
+      id?: unknown;
+      alertas?: unknown;
+      duplicada?: unknown;
+      duplicado?: unknown;
+    } | null;
+
+    if (body && Array.isArray(body.alertas) && body.alertas.length > 0) {
+      await guardarAlertasServidor(mov.id, body.alertas);
+    }
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
+async function enviarAnulacionMovCola(
+  reg: RegistroColaEnvio,
+  corteEn: string
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const movId = reg.mov_id ?? reg.venta_id;
+  const movPendiente = await leerRegistroColaEnvio(claveCola('mov', movId));
+  if (movPendiente) {
+    // El movimiento original aún está en cola; esperar hasta que se envíe primero
+    return 'SALTADA';
+  }
+
+  const mov = await leerMovimientoLocal(movId);
+  if (!mov || mov.tipo === 'VENTA' || mov.tipo === 'REINGRESO_ANULACION') {
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  const corteMs = Date.parse(corteEn);
+  const movMs = Date.parse(mov.creado_en);
+  if (Number.isFinite(corteMs) && Number.isFinite(movMs) && movMs <= corteMs) {
+    // Anterior al corte (nunca se envió al servidor); queda solo local
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  const motivo =
+    reg.motivo?.trim() || mov.anulacion?.motivo?.trim() || 'Anulada por el dueño';
+
+  try {
+    const resp = await apiFetch(`/movimientos/${encodeURIComponent(movId)}/anular`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ motivo }),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para enviar los envíos pendientes');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 409) {
+      // Ya estaba anulado en el servidor: cuenta como éxito
+      await quitarRegistroColaEnvio(reg.clave);
+      return 'ENVIADA';
+    }
+
+    if (resp.status === 400 || resp.status === 403 || resp.status === 404) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(
+        body,
+        'No se pudo anular el movimiento en el servidor.'
+      );
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
 async function procesarColaEnvio(): Promise<{
   huboCambiosLocales: boolean;
   noAutorizado: boolean;
@@ -1368,35 +1690,32 @@ async function procesarColaEnvio(): Promise<{
   let huboCambiosLocales = false;
 
   for (const reg of pendientes) {
+    let res: 'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO';
     if (reg.tipo === 'venta') {
-      const res = await enviarVentaCola(reg, corteRes.corteEn);
-      if (res === 'NO_AUTORIZADO') {
-        return { huboCambiosLocales, noAutorizado: true };
-      }
-      if (res === 'REINTENTAR') {
-        break;
-      }
-      if (res === 'ENVIADA') {
-        huboCambiosLocales = true;
-      }
+      res = await enviarVentaCola(reg, corteRes.corteEn);
+    } else if (reg.tipo === 'anular') {
+      res = await enviarAnulacionCola(reg);
+    } else if (reg.tipo === 'mov') {
+      res = await enviarMovimientoCola(reg, corteRes.corteEn);
     } else {
-      const res = await enviarAnulacionCola(reg);
-      if (res === 'NO_AUTORIZADO') {
-        return { huboCambiosLocales, noAutorizado: true };
-      }
-      if (res === 'REINTENTAR') {
-        break;
-      }
-      if (res === 'ENVIADA') {
-        huboCambiosLocales = true;
-      }
+      res = await enviarAnulacionMovCola(reg, corteRes.corteEn);
+    }
+
+    if (res === 'NO_AUTORIZADO') {
+      return { huboCambiosLocales, noAutorizado: true };
+    }
+    if (res === 'REINTENTAR') {
+      break;
+    }
+    if (res === 'ENVIADA') {
+      huboCambiosLocales = true;
     }
   }
 
   return { huboCambiosLocales, noAutorizado: false };
 }
 
-export async function reintentarVentaRechazada(clave: string): Promise<void> {
+export async function reintentarEnvioRechazado(clave: string): Promise<void> {
   const reg = await leerRegistroColaEnvio(clave);
   if (!reg) return;
 
@@ -1695,6 +2014,119 @@ export async function notificarCambioLocalSync(params: {
         tipo: 'anular',
         venta_id: ventaId,
         creado_en: new Date().toISOString(),
+        estado: 'pendiente',
+        error: null,
+        intentos: 0,
+        motivo: params.motivo,
+      });
+      huboEncolado = true;
+    }
+
+    if (!huboEncolado) return;
+    await emitirEstadoSync();
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (!leerSesionServidor()?.token) return;
+
+    colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio();
+          huboCambios = res.huboCambiosLocales;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      });
+    return;
+  }
+
+  if (params.tipo === 'mov') {
+    if (!params.usuario && !leerSesionServidor()?.token) return;
+    const corteEn = await leerCorteEn();
+    const corteMs = corteEn ? Date.parse(corteEn) : NaN;
+
+    let huboEncolado = false;
+    for (const movId of idsUnicos) {
+      const mov = await leerMovimientoLocal(movId);
+      if (!mov || !esTipoMovimientoManualSincronizable(mov.tipo)) continue;
+      if (Number.isFinite(corteMs) && Date.parse(mov.creado_en) <= corteMs) {
+        continue;
+      }
+      await guardarRegistroColaEnvio({
+        clave: claveCola('mov', movId),
+        tipo: 'mov',
+        venta_id: movId,
+        mov_id: movId,
+        creado_en: mov.creado_en,
+        estado: 'pendiente',
+        error: null,
+        intentos: 0,
+      });
+      huboEncolado = true;
+    }
+
+    if (!huboEncolado) return;
+    await emitirEstadoSync();
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (!leerSesionServidor()?.token) return;
+
+    colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio();
+          huboCambios = res.huboCambiosLocales;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      });
+    return;
+  }
+
+  if (params.tipo === 'anular_mov') {
+    if (!params.usuario && !leerSesionServidor()?.token) return;
+    const corteEn = await leerCorteEn();
+    const corteMs = corteEn ? Date.parse(corteEn) : NaN;
+
+    let huboEncolado = false;
+    for (const movId of idsUnicos) {
+      const [mov, movEnCola] = await Promise.all([
+        leerMovimientoLocal(movId),
+        leerRegistroColaEnvio(claveCola('mov', movId)),
+      ]);
+      if (!mov || mov.tipo === 'VENTA' || mov.tipo === 'REINGRESO_ANULACION') {
+        continue;
+      }
+      if (Number.isFinite(corteMs)) {
+        if (Date.parse(mov.creado_en) <= corteMs) {
+          continue;
+        }
+      } else if (!movEnCola) {
+        continue;
+      }
+
+      await guardarRegistroColaEnvio({
+        clave: claveCola('anular_mov', movId),
+        tipo: 'anular_mov',
+        venta_id: movId,
+        mov_id: movId,
+        creado_en: mov.anulacion?.anulado_en ?? new Date().toISOString(),
         estado: 'pendiente',
         error: null,
         intentos: 0,

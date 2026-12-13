@@ -100,7 +100,8 @@ export default function App() {
     sincronizando: false,
     pendientes: 0,
     ventasPendientes: 0,
-    ventasRechazadas: 0,
+    movimientosPendientes: 0,
+    enviosRechazados: 0,
     ultimaBajadaEn: null,
   });
   const [foliosServidor, setFoliosServidor] = useState<Record<string, number>>({});
@@ -380,6 +381,13 @@ export default function App() {
   if (syncEstado.ventasPendientes > 0) {
     partesPendientes.push(
       `${syncEstado.ventasPendientes} ${syncEstado.ventasPendientes === 1 ? 'venta' : 'ventas'}`
+    );
+  }
+  if (syncEstado.movimientosPendientes > 0) {
+    partesPendientes.push(
+      `${syncEstado.movimientosPendientes} ${
+        syncEstado.movimientosPendientes === 1 ? 'movimiento' : 'movimientos'
+      }`
     );
   }
   const hayPendientesSync = partesPendientes.length > 0;
