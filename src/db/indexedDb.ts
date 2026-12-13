@@ -1037,40 +1037,169 @@ export async function registrarConteoFisico(params: {
 
   const { fecha, hora, iso } = obtenerFechaHoraLocal();
   const conteoId = generarId();
-  let movimientoAjusteId: string | null = null;
+  const movimientoIdsCreados: string[] = [];
 
   if (diferencia !== 0) {
-    movimientoAjusteId = generarId();
     const signo: 1 | -1 = diferencia > 0 ? 1 : -1;
     const absDif = Math.abs(diferencia);
     const absCup = Math.abs(diferenciaCupCentavos);
 
-    tx.objectStore(STORES.MOVIMIENTOS_INVENTARIO).put({
-      id: movimientoAjusteId,
-      tipo: 'AJUSTE_CONTEO',
-      signo,
-      producto_id: prod.id,
-      producto_nombre_snapshot: prod.nombre,
-      cantidad_milesimas: absDif,
-      lote: 'GENERAL',
-      fecha_vencimiento: null,
-      moneda: 'CUP',
-      importe_centavos: absCup,
-      tasa_usada_cup_centavos: 100,
-      importe_cup_centavos: absCup,
-      venta_id: null,
-      conteo_id: conteoId,
-      nota:
-        params.nota.trim() ||
-        `Ajuste por conteo (${signo > 0 ? 'sobrante' : 'faltante'})`,
-      fecha,
-      hora,
-      creado_en: iso,
-      usuario_id: params.usuario.id,
-      usuario_nombre: params.usuario.nombre,
-      estado: 'ACTIVO',
-      anulacion: null,
-    } satisfies MovimientoInventario);
+    const lotesMapa = calcularLotesPorProducto(
+      todosMovs,
+      config.dias_alerta_vencimiento,
+      fecha
+    );
+    const lotesDisponibles = (lotesMapa.get(prod.id) ?? []).filter(
+      (l) => l.cantidad_milesimas > 0
+    );
+
+    const segmentos: Array<{
+      cantidad_milesimas: number;
+      lote: string;
+      fecha_vencimiento: string | null;
+    }> = [];
+
+    if (diferencia < 0) {
+      let restante = absDif;
+      for (const lote of lotesDisponibles) {
+        if (restante <= 0) break;
+        const tomar = Math.min(restante, lote.cantidad_milesimas);
+        if (tomar <= 0) continue;
+        segmentos.push({
+          cantidad_milesimas: tomar,
+          lote: lote.lote,
+          fecha_vencimiento: lote.fecha_vencimiento,
+        });
+        restante -= tomar;
+      }
+      if (restante > 0) {
+        segmentos.push({
+          cantidad_milesimas: restante,
+          lote: 'GENERAL',
+          fecha_vencimiento: null,
+        });
+      }
+    } else {
+      let loteDestino: { lote: string; fecha_vencimiento: string | null } = {
+        lote: 'GENERAL',
+        fecha_vencimiento: null,
+      };
+
+      if (lotesDisponibles.length > 0) {
+        const recenciaEntradaPorLote = new Map<string, string>();
+        const recenciaIngresoPorLote = new Map<string, string>();
+        const recenciaCualquieraPorLote = new Map<string, string>();
+
+        for (const mov of todosMovs) {
+          if (mov.estado !== 'ACTIVO' || mov.producto_id !== prod.id) continue;
+          const loteKey = mov.lote?.trim() || 'GENERAL';
+          const vencKey = mov.fecha_vencimiento || '';
+          const clave = `${loteKey}::${vencKey}`;
+
+          const prevAny = recenciaCualquieraPorLote.get(clave);
+          if (!prevAny || mov.creado_en > prevAny) {
+            recenciaCualquieraPorLote.set(clave, mov.creado_en);
+          }
+          if (mov.signo === 1) {
+            const prevIng = recenciaIngresoPorLote.get(clave);
+            if (!prevIng || mov.creado_en > prevIng) {
+              recenciaIngresoPorLote.set(clave, mov.creado_en);
+            }
+            if (mov.tipo === 'ENTRADA') {
+              const prevEnt = recenciaEntradaPorLote.get(clave);
+              if (!prevEnt || mov.creado_en > prevEnt) {
+                recenciaEntradaPorLote.set(clave, mov.creado_en);
+              }
+            }
+          }
+        }
+
+        let elegido = lotesDisponibles[0];
+        let mejorPrioridad = -1;
+        let mejorFecha = '';
+
+        for (const cand of lotesDisponibles) {
+          const clave = `${cand.lote}::${cand.fecha_vencimiento || ''}`;
+          const fechaEnt = recenciaEntradaPorLote.get(clave);
+          const fechaIng = recenciaIngresoPorLote.get(clave);
+          const fechaAny = recenciaCualquieraPorLote.get(clave) ?? '';
+
+          const prioridad = fechaEnt ? 3 : fechaIng ? 2 : 1;
+          const fechaOrden = fechaEnt ?? fechaIng ?? fechaAny;
+
+          if (
+            prioridad > mejorPrioridad ||
+            (prioridad === mejorPrioridad && fechaOrden > mejorFecha) ||
+            (prioridad === mejorPrioridad &&
+              fechaOrden === mejorFecha &&
+              (cand.fecha_vencimiento ?? '') > (elegido.fecha_vencimiento ?? ''))
+          ) {
+            elegido = cand;
+            mejorPrioridad = prioridad;
+            mejorFecha = fechaOrden;
+          }
+        }
+
+        loteDestino = {
+          lote: elegido.lote,
+          fecha_vencimiento: elegido.fecha_vencimiento,
+        };
+      }
+
+      segmentos.push({
+        cantidad_milesimas: absDif,
+        lote: loteDestino.lote,
+        fecha_vencimiento: loteDestino.fecha_vencimiento,
+      });
+    }
+
+    const movStore = tx.objectStore(STORES.MOVIMIENTOS_INVENTARIO);
+    const notaAjuste =
+      params.nota.trim() || `Ajuste por conteo (${signo > 0 ? 'sobrante' : 'faltante'})`;
+    let cupRestante = absCup;
+
+    for (let i = 0; i < segmentos.length; i++) {
+      const seg = segmentos[i];
+      const movId = generarId();
+      movimientoIdsCreados.push(movId);
+
+      const parteCup =
+        i === segmentos.length - 1
+          ? cupRestante
+          : Math.min(
+              cupRestante,
+              Math.max(
+                0,
+                Math.trunc((absCup * seg.cantidad_milesimas + Math.trunc(absDif / 2)) / absDif)
+              )
+            );
+      cupRestante -= parteCup;
+
+      movStore.put({
+        id: movId,
+        tipo: 'AJUSTE_CONTEO',
+        signo,
+        producto_id: prod.id,
+        producto_nombre_snapshot: prod.nombre,
+        cantidad_milesimas: seg.cantidad_milesimas,
+        lote: seg.lote,
+        fecha_vencimiento: seg.fecha_vencimiento,
+        moneda: 'CUP',
+        importe_centavos: parteCup,
+        tasa_usada_cup_centavos: 100,
+        importe_cup_centavos: parteCup,
+        venta_id: null,
+        conteo_id: conteoId,
+        nota: notaAjuste,
+        fecha,
+        hora,
+        creado_en: iso,
+        usuario_id: params.usuario.id,
+        usuario_nombre: params.usuario.nombre,
+        estado: 'ACTIVO',
+        anulacion: null,
+      } satisfies MovimientoInventario);
+    }
   }
 
   const conteo: ConteoFisico = {
@@ -1083,7 +1212,7 @@ export async function registrarConteoFisico(params: {
     diferencia_milesimas: diferencia,
     costo_unitario_cup_centavos: costoUnitarioCupCentavos,
     diferencia_cup_centavos: diferenciaCupCentavos,
-    movimiento_ajuste_id: movimientoAjusteId,
+    movimiento_ajuste_id: movimientoIdsCreados[0] ?? null,
     nota: params.nota.trim() || 'Conteo físico',
     fecha,
     hora,
@@ -1094,10 +1223,10 @@ export async function registrarConteoFisico(params: {
 
   tx.objectStore(STORES.CONTEOS_FISICOS).put(conteo);
   await txDone(tx);
-  if (movimientoAjusteId) {
+  if (movimientoIdsCreados.length > 0) {
     await notificarCambioSync({
       tipo: 'mov',
-      ids: [movimientoAjusteId],
+      ids: movimientoIdsCreados,
       usuario: params.usuario,
     });
   }

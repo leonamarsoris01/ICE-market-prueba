@@ -1311,38 +1311,73 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
                   </p>
                 ) : (
                   <>
-                    <p className="font-bold text-amber-800 dark:text-amber-300">
-                      Se encontraron {resultadoComparacionStock.diferencias.length}{' '}
-                      {resultadoComparacionStock.diferencias.length === 1
-                        ? 'diferencia'
-                        : 'diferencias'}
-                      :
-                    </p>
-                    <div className="divide-y divide-amber-200/80 dark:divide-amber-900/70 max-h-64 overflow-y-auto">
-                      {resultadoComparacionStock.diferencias.map((diff) => (
-                        <div
-                          key={`${diff.producto_id}::${diff.lote}`}
-                          className="py-1.5 flex flex-wrap items-center justify-between gap-2"
-                        >
-                          <div className="min-w-0">
-                            <p className="font-bold text-slate-900 dark:text-white truncate">
-                              {diff.producto_nombre}
-                            </p>
-                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                              Lote: {diff.lote}
-                            </p>
-                          </div>
-                          <div className="text-right tabular-nums shrink-0">
-                            <p className="text-slate-800 dark:text-slate-200 font-semibold">
-                              Local: {formatearCantidad(diff.local_milesimas, diff.unidad)}
-                            </p>
-                            <p className="text-amber-800 dark:text-amber-300 font-semibold">
-                              Servidor: {formatearCantidad(diff.servidor_milesimas, diff.unidad)}
-                            </p>
-                          </div>
+                    {resultadoComparacionStock.totalesCoinciden ? (
+                      <p className="font-bold text-amber-800 dark:text-amber-300">
+                        Totales iguales, pero el reparto por lote difiere
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <p className="font-bold text-amber-800 dark:text-amber-300">
+                          Diferencias en el total por producto (
+                          {resultadoComparacionStock.diferenciasTotales.length}):
+                        </p>
+                        <div className="divide-y divide-amber-200/80 dark:divide-amber-900/70 max-h-52 overflow-y-auto">
+                          {resultadoComparacionStock.diferenciasTotales.map((diff) => (
+                            <div
+                              key={diff.producto_id}
+                              className="py-1.5 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <p className="font-bold text-slate-900 dark:text-white truncate min-w-0">
+                                {diff.producto_nombre}
+                              </p>
+                              <div className="text-right tabular-nums shrink-0">
+                                <p className="text-slate-800 dark:text-slate-200 font-semibold">
+                                  Local: {formatearCantidad(diff.local_milesimas, diff.unidad)}
+                                </p>
+                                <p className="text-amber-800 dark:text-amber-300 font-semibold">
+                                  Servidor:{' '}
+                                  {formatearCantidad(diff.servidor_milesimas, diff.unidad)}
+                                </p>
+                              </div>
+                            </div>
+                          ))}
                         </div>
-                      ))}
-                    </div>
+                      </div>
+                    )}
+
+                    {resultadoComparacionStock.diferencias.length > 0 && (
+                      <div className="pt-2 border-t border-amber-200/80 dark:border-amber-900/70 space-y-1.5">
+                        <p className="font-bold text-amber-800 dark:text-amber-300">
+                          Diferencias por lote ({resultadoComparacionStock.diferencias.length}):
+                        </p>
+                        <div className="divide-y divide-amber-200/80 dark:divide-amber-900/70 max-h-64 overflow-y-auto">
+                          {resultadoComparacionStock.diferencias.map((diff) => (
+                            <div
+                              key={`${diff.producto_id}::${diff.lote}`}
+                              className="py-1.5 flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-bold text-slate-900 dark:text-white truncate">
+                                  {diff.producto_nombre}
+                                </p>
+                                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                                  Lote: {diff.lote}
+                                </p>
+                              </div>
+                              <div className="text-right tabular-nums shrink-0">
+                                <p className="text-slate-800 dark:text-slate-200 font-semibold">
+                                  Local: {formatearCantidad(diff.local_milesimas, diff.unidad)}
+                                </p>
+                                <p className="text-amber-800 dark:text-amber-300 font-semibold">
+                                  Servidor:{' '}
+                                  {formatearCantidad(diff.servidor_milesimas, diff.unidad)}
+                                </p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </>
                 )}
               </div>

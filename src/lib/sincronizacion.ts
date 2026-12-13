@@ -130,6 +130,14 @@ export interface EstadoAjustesSync {
   inventario_inicial_subido: boolean;
 }
 
+export interface DiferenciaTotalProductoServidor {
+  producto_id: string;
+  producto_nombre: string;
+  unidad: UnidadMedida;
+  local_milesimas: number;
+  servidor_milesimas: number;
+}
+
 export interface DiferenciaStockServidor {
   producto_id: string;
   producto_nombre: string;
@@ -141,6 +149,8 @@ export interface DiferenciaStockServidor {
 
 export interface ResultadoComparacionStock {
   coincide: boolean;
+  totalesCoinciden: boolean;
+  diferenciasTotales: DiferenciaTotalProductoServidor[];
   diferencias: DiferenciaStockServidor[];
 }
 
@@ -2913,30 +2923,39 @@ export async function compararStockConServidor(
   ]);
 
   const productoPorId = new Map(productos.map((p) => [p.id, p]));
-  const lotesLocales = calcularLotesPorProducto(movimientos);
 
-  const localPorClave = new Map<
+  const localPorLote = new Map<
     string,
     { producto_id: string; lote: string; cantidad_milesimas: number }
   >();
-  for (const [productoId, lotes] of lotesLocales.entries()) {
-    for (const l of lotes) {
-      if (l.cantidad_milesimas <= 0) continue;
-      const loteNorm = l.lote.trim() || 'GENERAL';
-      const clave = `${productoId}\u0000${loteNorm}`;
-      const previo = localPorClave.get(clave);
-      localPorClave.set(clave, {
-        producto_id: productoId,
-        lote: loteNorm,
-        cantidad_milesimas: (previo?.cantidad_milesimas ?? 0) + l.cantidad_milesimas,
-      });
-    }
+  const localTotalPorProducto = new Map<string, number>();
+
+  for (const mov of movimientos) {
+    if (mov.estado !== 'ACTIVO') continue;
+    const delta = mov.signo * mov.cantidad_milesimas;
+    if (!Number.isFinite(delta) || delta === 0) continue;
+
+    const loteNorm = mov.lote?.trim() || 'GENERAL';
+    const clave = `${mov.producto_id}\u0000${loteNorm}`;
+    const previo = localPorLote.get(clave);
+    localPorLote.set(clave, {
+      producto_id: mov.producto_id,
+      lote: loteNorm,
+      cantidad_milesimas: (previo?.cantidad_milesimas ?? 0) + delta,
+    });
+
+    localTotalPorProducto.set(
+      mov.producto_id,
+      (localTotalPorProducto.get(mov.producto_id) ?? 0) + delta
+    );
   }
 
-  const servidorPorClave = new Map<
+  const servidorPorLote = new Map<
     string,
     { producto_id: string; lote: string; cantidad_milesimas: number }
   >();
+  const servidorTotalPorProducto = new Map<string, number>();
+
   for (const fila of filasServidor) {
     if (!fila || typeof fila.producto_id !== 'string' || !fila.producto_id) continue;
     const cant =
@@ -2944,26 +2963,56 @@ export async function compararStockConServidor(
         ? Math.trunc(fila.cantidad_milesimas)
         : 0;
     if (cant === 0) continue;
+
     const loteNorm =
       typeof fila.lote === 'string' && fila.lote.trim() ? fila.lote.trim() : 'GENERAL';
     const clave = `${fila.producto_id}\u0000${loteNorm}`;
-    const previo = servidorPorClave.get(clave);
-    servidorPorClave.set(clave, {
+    const previo = servidorPorLote.get(clave);
+    servidorPorLote.set(clave, {
       producto_id: fila.producto_id,
       lote: loteNorm,
       cantidad_milesimas: (previo?.cantidad_milesimas ?? 0) + cant,
     });
+
+    servidorTotalPorProducto.set(
+      fila.producto_id,
+      (servidorTotalPorProducto.get(fila.producto_id) ?? 0) + cant
+    );
   }
 
+  const todosProductosIds = new Set<string>([
+    ...localTotalPorProducto.keys(),
+    ...servidorTotalPorProducto.keys(),
+  ]);
+
+  const diferenciasTotales: DiferenciaTotalProductoServidor[] = [];
+  for (const productoId of todosProductosIds) {
+    const localMilesimas = localTotalPorProducto.get(productoId) ?? 0;
+    const servidorMilesimas = servidorTotalPorProducto.get(productoId) ?? 0;
+    if (localMilesimas !== servidorMilesimas) {
+      const prod = productoPorId.get(productoId);
+      diferenciasTotales.push({
+        producto_id: productoId,
+        producto_nombre: prod?.nombre ?? productoId,
+        unidad: prod?.unidad ?? 'unidad',
+        local_milesimas: localMilesimas,
+        servidor_milesimas: servidorMilesimas,
+      });
+    }
+  }
+  diferenciasTotales.sort((a, b) =>
+    a.producto_nombre.localeCompare(b.producto_nombre, 'es')
+  );
+
   const todasLasClaves = new Set<string>([
-    ...localPorClave.keys(),
-    ...servidorPorClave.keys(),
+    ...localPorLote.keys(),
+    ...servidorPorLote.keys(),
   ]);
 
   const diferencias: DiferenciaStockServidor[] = [];
   for (const clave of todasLasClaves) {
-    const local = localPorClave.get(clave);
-    const servidor = servidorPorClave.get(clave);
+    const local = localPorLote.get(clave);
+    const servidor = servidorPorLote.get(clave);
     const localMilesimas = local?.cantidad_milesimas ?? 0;
     const servidorMilesimas = servidor?.cantidad_milesimas ?? 0;
     if (localMilesimas !== servidorMilesimas) {
@@ -2987,8 +3036,11 @@ export async function compararStockConServidor(
     return a.lote.localeCompare(b.lote, 'es');
   });
 
+  const totalesCoinciden = diferenciasTotales.length === 0;
   return {
-    coincide: diferencias.length === 0,
+    coincide: totalesCoinciden && diferencias.length === 0,
+    totalesCoinciden,
+    diferenciasTotales,
     diferencias,
   };
 }
