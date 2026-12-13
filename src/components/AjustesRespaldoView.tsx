@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  CloudUpload,
   Download,
   FileSpreadsheet,
   KeyRound,
@@ -50,6 +51,11 @@ import {
   type EvaluacionProductoPrecio,
   type PasoRedondeoCup,
 } from '../lib/preciosSugeridos';
+import {
+  subirCatalogoInicial,
+  type ProgresoSubidaCatalogo,
+  type ResultadoSubidaCatalogo,
+} from '../lib/sincronizacion';
 import {
   MONEDAS,
   type CambioHistorial,
@@ -228,6 +234,9 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
 
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null);
   const [procesando, setProcesando] = useState(false);
+  const [subiendoCatalogo, setSubiendoCatalogo] = useState(false);
+  const [progresoSubida, setProgresoSubida] = useState<ProgresoSubidaCatalogo | null>(null);
+  const [resumenSubida, setResumenSubida] = useState<ResultadoSubidaCatalogo | null>(null);
 
   useEffect(() => {
     setTasaUsd(formatearCentavos(configuracion.tasas_actuales.USD, false).replace(/,/g, ''));
@@ -705,6 +714,27 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     }
   };
 
+  const manejarSubirCatalogo = async () => {
+    setSubiendoCatalogo(true);
+    setProgresoSubida(null);
+    setResumenSubida(null);
+    setMensaje(null);
+    try {
+      const res = await subirCatalogoInicial(usuario, (prog) => {
+        setProgresoSubida(prog);
+      });
+      setResumenSubida(res);
+      await onRefrescar();
+      mostrarOk(
+        `Catálogo procesado: ${res.subidos} subidos, ${res.yaExistian} ya existían.`
+      );
+    } catch (err) {
+      mostrarErr(err);
+    } finally {
+      setSubiendoCatalogo(false);
+    }
+  };
+
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden px-3 py-3 space-y-4 pb-8">
       {mensaje && (
@@ -1036,6 +1066,62 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </button>
         </div>
       </section>
+
+      {/* Primera subida al servidor (solo Dueño) */}
+      {usuario.rol === 'DUENO' && (
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+          <div className="flex items-start gap-2">
+            <CloudUpload className="h-5 w-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Sincronización inicial con servidor
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Envía la configuración y todos los productos a la nube compartida sin sobrescribir lo que ya exista en el servidor.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={procesando || subiendoCatalogo}
+            onClick={() => void manejarSubirCatalogo()}
+            className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 dark:bg-emerald-600 px-4 text-sm font-bold text-white disabled:opacity-50"
+          >
+            <CloudUpload className="h-4 w-4" />
+            <span>
+              {subiendoCatalogo && progresoSubida
+                ? `Subiendo ${progresoSubida.actual} de ${progresoSubida.total}...`
+                : 'Subir catálogo al servidor'}
+            </span>
+          </button>
+
+          {subiendoCatalogo && progresoSubida && (
+            <p className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+              {progresoSubida.actual} de {progresoSubida.total} · {progresoSubida.nombreActual}
+            </p>
+          )}
+
+          {resumenSubida && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs space-y-1 tabular-nums">
+              <p className="font-bold text-slate-800 dark:text-slate-200">
+                Resumen ({resumenSubida.total} documentos):
+              </p>
+              <p className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                Subidos nuevos: {resumenSubida.subidos}
+              </p>
+              <p className="text-slate-600 dark:text-slate-300 font-semibold">
+                Ya existían en el servidor: {resumenSubida.yaExistian}
+              </p>
+              {resumenSubida.errores > 0 && (
+                <p className="text-red-600 dark:text-red-400 font-semibold">
+                  Con error de red: {resumenSubida.errores}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Tasas y negocio */}
       <form

@@ -47,7 +47,26 @@ import {
   registrarConsultaAutoMs,
 } from './lib/eltoque';
 import { borrarSesionServidor, suscribirSesionExpirada } from './lib/servidor';
+import {
+  sincronizarConServidor,
+  suscribirAvisosSync,
+  suscribirDatosActualizadosSync,
+  suscribirEstadoSync,
+  type AvisoSync,
+  type EstadoSync,
+} from './lib/sincronizacion';
 import type { CambioHistorial, UsuarioSesion } from './types/modelo';
+
+const INTERVALO_SYNC_MS = 2 * 60 * 1000;
+
+function formatearHoraSync(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms).toLocaleTimeString('es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 type PestanaDueno = 'VENDER' | 'VENTAS' | 'STOCK' | 'CAJA' | 'AJUSTES';
 type PestanaVendedor = 'VENDER' | 'PRECIOS';
@@ -76,6 +95,12 @@ export default function App() {
   const [avisoSoloDuenoManual, setAvisoSoloDuenoManual] = useState(false);
   const [avisoSesion, setAvisoSesion] = useState<string | null>(null);
   const [avisoLoginExterno, setAvisoLoginExterno] = useState<string | null>(null);
+  const [syncEstado, setSyncEstado] = useState<EstadoSync>({
+    sincronizando: false,
+    pendientes: 0,
+    ultimaBajadaEn: null,
+  });
+  const [avisoSync, setAvisoSync] = useState<AvisoSync | null>(null);
 
   const estadoRef = useRef<SnapshotEstadoApp | null>(null);
   estadoRef.current = estado;
@@ -94,9 +119,13 @@ export default function App() {
       setAvisoSesion(null);
       setAvisoLoginExterno(msg);
     });
+    const unsubEstadoSync = suscribirEstadoSync((est) => setSyncEstado(est));
+    const unsubAvisosSync = suscribirAvisosSync((av) => setAvisoSync(av));
     return () => {
       unsubHistorial();
       unsubSesion();
+      unsubEstadoSync();
+      unsubAvisosSync();
     };
   }, []);
 
@@ -154,10 +183,15 @@ export default function App() {
 
   useEffect(() => {
     void refrescarEstado();
+    return suscribirDatosActualizadosSync(() => {
+      void refrescarEstado();
+    });
   }, [refrescarEstado]);
 
   const ejecutarActualizacionTasas = useCallback(
     async (esAutomatica: boolean) => {
+      const u = usuarioRef.current;
+      if (!u || (u.rol !== 'DUENO' && u.rol !== 'ADMIN')) return;
       if (actualizandoRef.current) return;
       if (esAutomatica) {
         if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -200,12 +234,49 @@ export default function App() {
     [refrescarEstado]
   );
 
+  // Actualización automática de tasas (elTOQUE) solo para DUENO y ADMIN
   useEffect(() => {
-    if (!cargando && estado && !autoInicioHechoRef.current) {
+    if (!usuario) {
+      autoInicioHechoRef.current = false;
+      return;
+    }
+    const puedeActualizar = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
+    if (!cargando && estado && puedeActualizar && !autoInicioHechoRef.current) {
       autoInicioHechoRef.current = true;
       void ejecutarActualizacionTasas(true);
     }
-  }, [cargando, estado, ejecutarActualizacionTasas]);
+  }, [cargando, estado, usuario, ejecutarActualizacionTasas]);
+
+  // Sincronización con servidor: al entrar, al volver a primer plano, al recuperar conexión y cada 2 minutos
+  useEffect(() => {
+    if (!usuario || cargando) return;
+
+    const dispararSync = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void sincronizarConServidor(usuario);
+    };
+
+    dispararSync();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        dispararSync();
+      }
+    };
+    const onOnline = () => {
+      dispararSync();
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    const intervalId = window.setInterval(dispararSync, INTERVALO_SYNC_MS);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+      window.clearInterval(intervalId);
+    };
+  }, [usuario, cargando]);
 
   const alertaTasaVieja = useMemo(() => {
     if (!estado) return false;
@@ -293,28 +364,48 @@ export default function App() {
   }
 
   const esDueno = usuario.rol === 'DUENO';
+  const puedeEditarTasas = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
+  const textoIndicadorSync = !isOnline
+    ? 'Sin conexión'
+    : syncEstado.pendientes > 0
+      ? `Pendiente: ${syncEstado.pendientes} ${syncEstado.pendientes === 1 ? 'cambio' : 'cambios'}`
+      : syncEstado.ultimaBajadaEn
+        ? `Sincronizado ${formatearHoraSync(syncEstado.ultimaBajadaEn)}`
+        : syncEstado.sincronizando
+          ? 'Sincronizando...'
+          : 'Sincronizado';
 
   return (
     <div className="h-dvh flex flex-col bg-[#F4F6F8] dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
       {/* Barra superior compacta */}
-      <header className="shrink-0 h-13 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 flex items-center justify-between gap-2">
-        <div className="min-w-0 flex items-center gap-2">
-          <span className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-white truncate">
-            {estado.configuracion.nombre_mercado}
-          </span>
-          <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
-            · {esDueno ? 'Dueño' : 'Vendedor'}
+      <header className="shrink-0 min-h-13 py-1 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 flex items-center justify-between gap-2">
+        <div className="min-w-0 flex flex-col justify-center">
+          <div className="min-w-0 flex items-center gap-1.5">
+            <span className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-white truncate">
+              {estado.configuracion.nombre_mercado}
+            </span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+              · {usuario.nombre} ({esDueno ? 'Dueño' : 'Vendedor'})
+            </span>
+          </div>
+          <span
+            className={`text-[11px] leading-tight truncate ${
+              !isOnline || syncEstado.pendientes > 0
+                ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                : 'text-emerald-700 dark:text-emerald-400 font-medium'
+            }`}
+          >
+            {textoIndicadorSync}
           </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
           {!isOnline && (
             <span
-              className="inline-flex items-center gap-1 text-xs font-bold text-amber-700 dark:text-amber-400 px-2"
+              className="inline-flex items-center gap-1 text-xs font-bold text-amber-700 dark:text-amber-400 px-1"
               title="Sin internet. Todo se guarda en el teléfono."
             >
               <WifiOff className="h-4 w-4" />
-              <span className="hidden sm:inline">Sin conexión</span>
             </span>
           )}
           <PWAInstallButton />
@@ -356,6 +447,28 @@ export default function App() {
         </div>
       )}
 
+      {/* Aviso discreto de sincronización (conflicto 409 o permiso 403) */}
+      {avisoSync && (
+        <div
+          role="status"
+          className={`shrink-0 border-b px-3 py-1.5 flex items-center justify-between gap-2 text-xs font-semibold ${
+            avisoSync.tipo === 'error'
+              ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-900 text-red-900 dark:text-red-200'
+              : 'bg-sky-50 dark:bg-sky-950/60 border-sky-200 dark:border-sky-900 text-sky-900 dark:text-sky-200'
+          }`}
+        >
+          <span className="min-w-0 break-words">{avisoSync.texto}</span>
+          <button
+            type="button"
+            onClick={() => setAvisoSync(null)}
+            aria-label="Cerrar aviso de sincronización"
+            className="shrink-0 p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Alerta no bloqueante si la tasa tiene más de 24h o no tiene fecha */}
       {alertaTasaVieja && (
         <div
@@ -368,31 +481,33 @@ export default function App() {
               Atención: la tasa tiene más de 24 horas o no tiene fecha. Los precios pueden estar mal.
             </span>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              disabled={actualizandoTasas}
-              onClick={() => void ejecutarActualizacionTasas(false)}
-              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-700 dark:bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${actualizandoTasas ? 'animate-spin' : ''}`} />
-              <span>{actualizandoTasas ? 'Actualizando...' : 'Actualizar ahora'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (esDueno) {
-                  setTabDueno('AJUSTES');
-                  setEnfocarManualNonce((n) => n + 1);
-                } else {
-                  setAvisoSoloDuenoManual(true);
-                }
-              }}
-              className="min-h-[34px] rounded-lg border border-amber-700/40 dark:border-amber-500/40 bg-white/80 dark:bg-slate-900 px-2.5 py-1 text-xs font-bold text-amber-950 dark:text-amber-200 whitespace-nowrap"
-            >
-              Poner manual
-            </button>
-          </div>
+          {puedeEditarTasas && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={actualizandoTasas}
+                onClick={() => void ejecutarActualizacionTasas(false)}
+                className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-700 dark:bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${actualizandoTasas ? 'animate-spin' : ''}`} />
+                <span>{actualizandoTasas ? 'Actualizando...' : 'Actualizar ahora'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (esDueno) {
+                    setTabDueno('AJUSTES');
+                    setEnfocarManualNonce((n) => n + 1);
+                  } else {
+                    setAvisoSoloDuenoManual(true);
+                  }
+                }}
+                className="min-h-[34px] rounded-lg border border-amber-700/40 dark:border-amber-500/40 bg-white/80 dark:bg-slate-900 px-2.5 py-1 text-xs font-bold text-amber-950 dark:text-amber-200 whitespace-nowrap"
+              >
+                Poner manual
+              </button>
+            </div>
+          )}
         </div>
       )}
 

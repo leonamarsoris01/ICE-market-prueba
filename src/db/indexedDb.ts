@@ -85,6 +85,31 @@ export const DEMO_PRODUCT_IDS: ReadonlySet<string> = new Set([
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+export type HandlerCambioSync = (params: {
+  tipo: 'config' | 'producto';
+  ids: string[];
+  usuario?: UsuarioSesion | null;
+}) => Promise<void>;
+
+let handlerCambioSync: HandlerCambioSync | null = null;
+
+export function registrarHandlerCambioSync(handler: HandlerCambioSync): void {
+  handlerCambioSync = handler;
+}
+
+async function notificarCambioSync(params: {
+  tipo: 'config' | 'producto';
+  ids: string[];
+  usuario?: UsuarioSesion | null;
+}): Promise<void> {
+  if (!handlerCambioSync || params.ids.length === 0) return;
+  try {
+    await handlerCambioSync(params);
+  } catch (err) {
+    console.warn('Error al encolar cambio para sincronización:', err);
+  }
+}
+
 function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
@@ -1125,6 +1150,12 @@ export async function guardarProducto(params: {
     }
   }
 
+  await notificarCambioSync({
+    tipo: 'producto',
+    ids: [producto.id],
+    usuario: params.usuario,
+  });
+
   return producto;
 }
 
@@ -1144,6 +1175,11 @@ export async function alternarEstadoProducto(params: {
   const { iso } = obtenerFechaHoraLocal();
   prodStore.put({ ...prod, activo: params.activo, actualizado_en: iso });
   await txDone(tx);
+  await notificarCambioSync({
+    tipo: 'producto',
+    ids: [params.productoId],
+    usuario: params.usuario,
+  });
 }
 
 export async function registrarMovimientoInventario(params: {
@@ -1680,6 +1716,11 @@ export async function actualizarConfiguracionYTasas(params: {
   if (entradasHistorial.length > 0) {
     await registrarCambiosHistorial(entradasHistorial);
   }
+  await notificarCambioSync({
+    tipo: 'config',
+    ids: ['global'],
+    usuario: params.usuario,
+  });
 }
 
 export async function actualizarTasasAutomaticas(params: {
@@ -1762,6 +1803,11 @@ export async function actualizarTasasAutomaticas(params: {
   if (entradasHistorial.length > 0) {
     await registrarCambiosHistorial(entradasHistorial);
   }
+  await notificarCambioSync({
+    tipo: 'config',
+    ids: ['global'],
+    usuario: params.usuario,
+  });
 }
 
 export async function actualizarConfiguracionPreciosSugeridos(params: {
@@ -1863,6 +1909,11 @@ export async function actualizarConfiguracionPreciosSugeridos(params: {
   if (entradasHistorial.length > 0) {
     await registrarCambiosHistorial(entradasHistorial);
   }
+  await notificarCambioSync({
+    tipo: 'config',
+    ids: ['global'],
+    usuario: params.usuario,
+  });
 }
 
 export async function aprobarPreciosProductos(params: {
@@ -1949,6 +2000,11 @@ export async function aprobarPreciosProductos(params: {
   if (entradasHistorial.length > 0) {
     await registrarCambiosHistorial(entradasHistorial);
   }
+  await notificarCambioSync({
+    tipo: 'producto',
+    ids: params.aprobaciones.map((a) => a.productoId),
+    usuario: params.usuario,
+  });
   return aprobados;
 }
 
