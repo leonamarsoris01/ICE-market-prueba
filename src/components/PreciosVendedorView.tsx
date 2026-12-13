@@ -97,6 +97,11 @@ export const PreciosVendedorView: React.FC<PreciosVendedorViewProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto px-3 pb-4">
+        {productosActivos.length === 0 ? (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+            No hay productos disponibles.
+          </div>
+        ) : (
         <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
           {productosActivos.map((p) => {
             const stock = stockMapa.get(p.id) ?? 0;
@@ -131,6 +136,7 @@ export const PreciosVendedorView: React.FC<PreciosVendedorViewProps> = ({
             );
           })}
         </div>
+        )}
       </div>
     </div>
   );

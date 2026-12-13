@@ -1,13 +1,16 @@
 import { abrirDB, registrarHandlerCambioSync } from '../db/indexedDb';
 import { calcularLotesPorProducto } from './calculos';
 import { sha256Hex } from './crypto';
+import { obtenerFechaHoraLocal } from './dinero';
 import { apiFetch, leerSesionServidor, notificarSesionExpirada } from './servidor';
 import type {
   Configuracion,
+  DatosAnulacion,
   Moneda,
   MovimientoInventario,
   Producto,
   TasasDetallePorMoneda,
+  TipoMovimientoInventario,
   UnidadMedida,
   UsuarioSesion,
   Venta,
@@ -34,6 +37,8 @@ const APP_STORE_MOVIMIENTOS_INVENTARIO = 'movimientos_inventario';
 
 const AJUSTE_CORTE_EN = 'corte_en';
 const AJUSTE_INVENTARIO_INICIAL_SUBIDO = 'inventario_inicial_subido';
+const AJUSTE_MOV_SEQ = 'mov_seq';
+const AJUSTE_ANUL_SEQ = 'anul_seq';
 
 export type TipoDocSync = 'config' | 'producto';
 export type TipoColaEnvio = 'venta' | 'anular' | 'mov' | 'anular_mov';
@@ -81,7 +86,7 @@ export interface RegistroAlertasServidor {
 
 interface RegistroAjusteSync {
   clave: string;
-  valor: string | boolean;
+  valor: string | number | boolean;
 }
 
 export interface EstadoSync {
@@ -125,10 +130,29 @@ export interface EstadoAjustesSync {
   inventario_inicial_subido: boolean;
 }
 
+export interface DiferenciaStockServidor {
+  producto_id: string;
+  producto_nombre: string;
+  unidad: UnidadMedida;
+  lote: string;
+  local_milesimas: number;
+  servidor_milesimas: number;
+}
+
+export interface ResultadoComparacionStock {
+  coincide: boolean;
+  diferencias: DiferenciaStockServidor[];
+}
+
 let syncDbPromise: Promise<IDBDatabase> | null = null;
 let sincronizandoAhora = false;
 let encolandoSync = false;
 let colaPush: Promise<void> = Promise.resolve();
+let bajandoInventarioPromise: Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> | null = null;
 
 const estadoListeners = new Set<(estado: EstadoSync) => void>();
 const avisoListeners = new Set<(aviso: AvisoSync) => void>();
@@ -1669,25 +1693,27 @@ async function enviarAnulacionMovCola(
 async function procesarColaEnvio(): Promise<{
   huboCambiosLocales: boolean;
   noAutorizado: boolean;
+  colaVaciada: boolean;
 }> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { huboCambiosLocales: false, noAutorizado: false };
+    return { huboCambiosLocales: false, noAutorizado: false, colaVaciada: false };
   }
   if (!leerSesionServidor()?.token) {
-    return { huboCambiosLocales: false, noAutorizado: false };
+    return { huboCambiosLocales: false, noAutorizado: false, colaVaciada: false };
   }
 
   const corteRes = await verificarOCrearCorteDesdeStockSiFalta();
   if (corteRes.noAutorizado) {
-    return { huboCambiosLocales: false, noAutorizado: true };
+    return { huboCambiosLocales: false, noAutorizado: true, colaVaciada: false };
   }
   if (!corteRes.corteEn) {
-    return { huboCambiosLocales: false, noAutorizado: false };
+    return { huboCambiosLocales: false, noAutorizado: false, colaVaciada: false };
   }
 
   const cola = await listarColaEnvio();
   const pendientes = cola.filter((r) => r.estado === 'pendiente');
   let huboCambiosLocales = false;
+  let detenidoPorRed = false;
 
   for (const reg of pendientes) {
     let res: 'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO';
@@ -1702,9 +1728,10 @@ async function procesarColaEnvio(): Promise<{
     }
 
     if (res === 'NO_AUTORIZADO') {
-      return { huboCambiosLocales, noAutorizado: true };
+      return { huboCambiosLocales, noAutorizado: true, colaVaciada: false };
     }
     if (res === 'REINTENTAR') {
+      detenidoPorRed = true;
       break;
     }
     if (res === 'ENVIADA') {
@@ -1712,7 +1739,394 @@ async function procesarColaEnvio(): Promise<{
     }
   }
 
-  return { huboCambiosLocales, noAutorizado: false };
+  return {
+    huboCambiosLocales,
+    noAutorizado: false,
+    colaVaciada: !detenidoPorRed,
+  };
+}
+
+interface ServidorMovimientoSync {
+  seq?: unknown;
+  id?: unknown;
+  tipo?: unknown;
+  signo?: unknown;
+  producto_id?: unknown;
+  producto_nombre?: unknown;
+  cantidad_milesimas?: unknown;
+  lote?: unknown;
+  fecha_vencimiento?: unknown;
+  moneda?: unknown;
+  importe_centavos?: unknown;
+  tasa_usada_cup_centavos?: unknown;
+  importe_cup_centavos?: unknown;
+  venta_id?: unknown;
+  nota?: unknown;
+  creado_en?: unknown;
+  fecha?: unknown;
+  hora?: unknown;
+  usuario_id?: unknown;
+  usuario_nombre?: unknown;
+}
+
+interface ServidorAnulacionSync {
+  seq?: unknown;
+  objetivo_tipo?: unknown;
+  objetivo_id?: unknown;
+  motivo?: unknown;
+  usuario_id?: unknown;
+  usuario_nombre?: unknown;
+  creado_en?: unknown;
+}
+
+async function leerMarcadoresInventario(): Promise<{ movSeq: number; anulSeq: number }> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readonly');
+  const store = tx.objectStore(STORE_AJUSTES);
+  const [movReg, anulReg] = await Promise.all([
+    reqToPromise<RegistroAjusteSync | undefined>(store.get(AJUSTE_MOV_SEQ)),
+    reqToPromise<RegistroAjusteSync | undefined>(store.get(AJUSTE_ANUL_SEQ)),
+  ]);
+
+  const movSeq =
+    typeof movReg?.valor === 'number' && Number.isFinite(movReg.valor) && movReg.valor >= 0
+      ? Math.trunc(movReg.valor)
+      : 0;
+  const anulSeq =
+    typeof anulReg?.valor === 'number' && Number.isFinite(anulReg.valor) && anulReg.valor >= 0
+      ? Math.trunc(anulReg.valor)
+      : 0;
+
+  return { movSeq, anulSeq };
+}
+
+async function guardarMarcadoresInventario(movSeq: number, anulSeq: number): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readwrite');
+  const store = tx.objectStore(STORE_AJUSTES);
+  store.put({
+    clave: AJUSTE_MOV_SEQ,
+    valor: Math.max(0, Math.trunc(movSeq)),
+  } satisfies RegistroAjusteSync);
+  store.put({
+    clave: AJUSTE_ANUL_SEQ,
+    valor: Math.max(0, Math.trunc(anulSeq)),
+  } satisfies RegistroAjusteSync);
+  await txDone(tx);
+}
+
+function normalizarTipoMovimientoSync(raw: unknown): TipoMovimientoInventario | null {
+  switch (raw) {
+    case 'ENTRADA':
+    case 'VENTA':
+    case 'MERMA':
+    case 'CONSUMO_PROPIO':
+    case 'AJUSTE_CONTEO':
+    case 'REINGRESO_ANULACION':
+      return raw;
+    default:
+      return null;
+  }
+}
+
+function normalizarMonedaSync(raw: unknown): Moneda {
+  if (raw === 'USD' || raw === 'EUR' || raw === 'MLC' || raw === 'CUP') {
+    return raw;
+  }
+  return 'CUP';
+}
+
+function construirMovimientoDesdeServidor(raw: ServidorMovimientoSync): MovimientoInventario | null {
+  if (typeof raw.id !== 'string' || !raw.id) return null;
+  if (typeof raw.producto_id !== 'string' || !raw.producto_id) return null;
+  const tipo = normalizarTipoMovimientoSync(raw.tipo);
+  if (!tipo) return null;
+
+  const creadoEn =
+    typeof raw.creado_en === 'string' && Number.isFinite(Date.parse(raw.creado_en))
+      ? raw.creado_en
+      : new Date().toISOString();
+  const fechaHoraFallback = obtenerFechaHoraLocal(new Date(creadoEn));
+
+  const fecha = typeof raw.fecha === 'string' && raw.fecha ? raw.fecha : fechaHoraFallback.fecha;
+  const hora = typeof raw.hora === 'string' && raw.hora ? raw.hora : fechaHoraFallback.hora;
+
+  const signoDefault: 1 | -1 =
+    tipo === 'VENTA' || tipo === 'MERMA' || tipo === 'CONSUMO_PROPIO' ? -1 : 1;
+  const signo: 1 | -1 = raw.signo === -1 ? -1 : raw.signo === 1 ? 1 : signoDefault;
+
+  const lote =
+    typeof raw.lote === 'string' && raw.lote.trim() ? raw.lote.trim() : 'GENERAL';
+  const fechaVencimiento =
+    typeof raw.fecha_vencimiento === 'string' && raw.fecha_vencimiento.trim()
+      ? raw.fecha_vencimiento.trim()
+      : null;
+
+  return {
+    id: raw.id,
+    tipo,
+    signo,
+    producto_id: raw.producto_id,
+    producto_nombre_snapshot:
+      typeof raw.producto_nombre === 'string' ? raw.producto_nombre : '',
+    cantidad_milesimas:
+      typeof raw.cantidad_milesimas === 'number' && Number.isFinite(raw.cantidad_milesimas)
+        ? Math.trunc(raw.cantidad_milesimas)
+        : 0,
+    lote,
+    fecha_vencimiento: fechaVencimiento,
+    moneda: normalizarMonedaSync(raw.moneda),
+    importe_centavos:
+      typeof raw.importe_centavos === 'number' && Number.isFinite(raw.importe_centavos)
+        ? Math.trunc(raw.importe_centavos)
+        : 0,
+    tasa_usada_cup_centavos:
+      typeof raw.tasa_usada_cup_centavos === 'number' &&
+      Number.isFinite(raw.tasa_usada_cup_centavos)
+        ? Math.trunc(raw.tasa_usada_cup_centavos)
+        : 0,
+    importe_cup_centavos:
+      typeof raw.importe_cup_centavos === 'number' && Number.isFinite(raw.importe_cup_centavos)
+        ? Math.trunc(raw.importe_cup_centavos)
+        : 0,
+    venta_id: typeof raw.venta_id === 'string' && raw.venta_id ? raw.venta_id : null,
+    conteo_id: null,
+    nota: typeof raw.nota === 'string' ? raw.nota : '',
+    fecha,
+    hora,
+    creado_en: creadoEn,
+    usuario_id: typeof raw.usuario_id === 'string' ? raw.usuario_id : '',
+    usuario_nombre: typeof raw.usuario_nombre === 'string' ? raw.usuario_nombre : '',
+    estado: 'ACTIVO',
+    anulacion: null,
+  };
+}
+
+async function ejecutarBajadaInventarioDelServidor(): Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+  if (!leerSesionServidor()?.token) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  try {
+    const { movSeq, anulSeq } = await leerMarcadoresInventario();
+    let cursorMov = movSeq;
+    let cursorAnul = anulSeq;
+    let hayMas = true;
+
+    const todosMovimientos: ServidorMovimientoSync[] = [];
+    const todasAnulaciones: ServidorAnulacionSync[] = [];
+
+    while (hayMas) {
+      const resp = await apiFetch(
+        `/sync/inventario?mov=${encodeURIComponent(String(cursorMov))}&anul=${encodeURIComponent(
+          String(cursorAnul)
+        )}&limite=300`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+        }
+      );
+
+      if (resp.status === 401) {
+        return { ok: false, noAutorizado: true, huboCambiosLocales: false };
+      }
+      if (!resp.ok) {
+        return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+      }
+
+      const body = (await resp.json().catch(() => null)) as {
+        movimientos?: unknown;
+        anulaciones?: unknown;
+        mov_hasta?: unknown;
+        anul_hasta?: unknown;
+        hay_mas?: unknown;
+      } | null;
+
+      if (!body || typeof body !== 'object') {
+        return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+      }
+
+      const movs = Array.isArray(body.movimientos)
+        ? (body.movimientos as ServidorMovimientoSync[])
+        : [];
+      const anuls = Array.isArray(body.anulaciones)
+        ? (body.anulaciones as ServidorAnulacionSync[])
+        : [];
+
+      todosMovimientos.push(...movs);
+      todasAnulaciones.push(...anuls);
+
+      const siguienteMov =
+        typeof body.mov_hasta === 'number' && Number.isFinite(body.mov_hasta)
+          ? Math.max(0, Math.trunc(body.mov_hasta))
+          : cursorMov;
+      const siguienteAnul =
+        typeof body.anul_hasta === 'number' && Number.isFinite(body.anul_hasta)
+          ? Math.max(0, Math.trunc(body.anul_hasta))
+          : cursorAnul;
+      const hayMasResp = body.hay_mas === true;
+
+      if (
+        hayMasResp &&
+        movs.length === 0 &&
+        anuls.length === 0 &&
+        siguienteMov === cursorMov &&
+        siguienteAnul === cursorAnul
+      ) {
+        cursorMov = siguienteMov;
+        cursorAnul = siguienteAnul;
+        break;
+      }
+
+      cursorMov = siguienteMov;
+      cursorAnul = siguienteAnul;
+      hayMas = hayMasResp;
+    }
+
+    let huboCambiosLocales = false;
+
+    if (todosMovimientos.length > 0 || todasAnulaciones.length > 0) {
+      const ajustes = await leerEstadoAjustesSync();
+      const inventarioInicialSubido = ajustes.inventario_inicial_subido === true;
+
+      const dbApp = await abrirDB();
+      const tx = dbApp.transaction(
+        [APP_STORE_MOVIMIENTOS_INVENTARIO, APP_STORE_VENTAS],
+        'readwrite'
+      );
+      const movStore = tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO);
+      const ventasStore = tx.objectStore(APP_STORE_VENTAS);
+
+      const [movKeysRaw, ventaKeysRaw] = await Promise.all([
+        reqToPromise<IDBValidKey[]>(movStore.getAllKeys()),
+        reqToPromise<IDBValidKey[]>(ventasStore.getAllKeys()),
+      ]);
+
+      const movIdsExistentes = new Set(movKeysRaw.map((k) => String(k)));
+      const ventaIdsExistentes = new Set(ventaKeysRaw.map((k) => String(k)));
+
+      // 1. Primero aplicar todos los movimientos
+      for (const rawMov of todosMovimientos) {
+        const mov = construirMovimientoDesdeServidor(rawMov);
+        if (!mov) continue;
+
+        if (movIdsExistentes.has(mov.id)) {
+          continue;
+        }
+        if (mov.tipo === 'VENTA' && mov.venta_id && ventaIdsExistentes.has(mov.venta_id)) {
+          continue;
+        }
+        if (mov.id.startsWith('ini-') && inventarioInicialSubido) {
+          continue;
+        }
+
+        movStore.put(mov);
+        movIdsExistentes.add(mov.id);
+        huboCambiosLocales = true;
+      }
+
+      // 2. Luego aplicar todas las anulaciones en la misma transacción (idempotente)
+      const ventaIdIndex = movStore.index('venta_id');
+      for (const rawAnul of todasAnulaciones) {
+        if (typeof rawAnul.objetivo_id !== 'string' || !rawAnul.objetivo_id) continue;
+        const objetivoTipo =
+          rawAnul.objetivo_tipo === 'venta' || rawAnul.objetivo_tipo === 'movimiento'
+            ? rawAnul.objetivo_tipo
+            : null;
+        if (!objetivoTipo) continue;
+
+        const creadoEn =
+          typeof rawAnul.creado_en === 'string' &&
+          Number.isFinite(Date.parse(rawAnul.creado_en))
+            ? rawAnul.creado_en
+            : new Date().toISOString();
+        const { fecha, hora } = obtenerFechaHoraLocal(new Date(creadoEn));
+        const anulacion: DatosAnulacion = {
+          motivo: typeof rawAnul.motivo === 'string' ? rawAnul.motivo : '',
+          usuario_id: typeof rawAnul.usuario_id === 'string' ? rawAnul.usuario_id : '',
+          usuario_nombre:
+            typeof rawAnul.usuario_nombre === 'string' ? rawAnul.usuario_nombre : '',
+          fecha,
+          hora,
+          anulado_en: creadoEn,
+        };
+
+        if (objetivoTipo === 'movimiento') {
+          const movLocal = await reqToPromise<MovimientoInventario | undefined>(
+            movStore.get(rawAnul.objetivo_id)
+          );
+          if (movLocal && movLocal.estado !== 'ANULADO') {
+            movStore.put({
+              ...movLocal,
+              estado: 'ANULADO',
+              anulacion,
+            } satisfies MovimientoInventario);
+            huboCambiosLocales = true;
+          }
+        } else {
+          const movsVenta = await reqToPromise<MovimientoInventario[]>(
+            ventaIdIndex.getAll(rawAnul.objetivo_id)
+          );
+          for (const mov of movsVenta) {
+            if (mov.estado !== 'ANULADO') {
+              movStore.put({
+                ...mov,
+                estado: 'ANULADO',
+                anulacion,
+              } satisfies MovimientoInventario);
+              huboCambiosLocales = true;
+            }
+          }
+
+          const ventaLocal = await reqToPromise<Venta | undefined>(
+            ventasStore.get(rawAnul.objetivo_id)
+          );
+          if (ventaLocal && ventaLocal.estado === 'COMPLETADA') {
+            ventasStore.put({
+              ...ventaLocal,
+              estado: 'ANULADA',
+              anulacion,
+            } satisfies Venta);
+            huboCambiosLocales = true;
+          }
+        }
+      }
+
+      await txDone(tx);
+    }
+
+    // Solo avanzar los marcadores después de que la transacción completa termine bien
+    if (cursorMov !== movSeq || cursorAnul !== anulSeq) {
+      await guardarMarcadoresInventario(cursorMov, cursorAnul);
+    }
+
+    return { ok: true, noAutorizado: false, huboCambiosLocales };
+  } catch {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+}
+
+export function bajarInventarioDelServidor(): Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> {
+  if (bajandoInventarioPromise) {
+    return bajandoInventarioPromise;
+  }
+
+  bajandoInventarioPromise = ejecutarBajadaInventarioDelServidor().finally(() => {
+    bajandoInventarioPromise = null;
+  });
+
+  return bajandoInventarioPromise;
 }
 
 export async function reintentarEnvioRechazado(clave: string): Promise<void> {
@@ -1737,7 +2151,11 @@ export async function reintentarEnvioRechazado(clave: string): Promise<void> {
       let huboCambios = false;
       try {
         const res = await procesarColaEnvio();
-        huboCambios = res.huboCambiosLocales;
+        if (res.huboCambiosLocales) huboCambios = true;
+        if (!res.noAutorizado && res.colaVaciada) {
+          const invRes = await bajarInventarioDelServidor();
+          if (invRes.huboCambiosLocales) huboCambios = true;
+        }
       } finally {
         encolandoSync = false;
         await emitirEstadoSync();
@@ -1926,6 +2344,10 @@ export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<
 
         const ventasRes = await procesarColaEnvio();
         if (ventasRes.huboCambiosLocales) huboCambiosTotales = true;
+        if (ventasRes.noAutorizado) return;
+
+        const invRes = await bajarInventarioDelServidor();
+        if (invRes.huboCambiosLocales) huboCambiosTotales = true;
       } finally {
         sincronizandoAhora = false;
         await emitirEstadoSync();
@@ -1985,7 +2407,11 @@ export async function notificarCambioLocalSync(params: {
         let huboCambios = false;
         try {
           const res = await procesarColaEnvio();
-          huboCambios = res.huboCambiosLocales;
+          if (res.huboCambiosLocales) huboCambios = true;
+          if (!res.noAutorizado && res.colaVaciada) {
+            const invRes = await bajarInventarioDelServidor();
+            if (invRes.huboCambiosLocales) huboCambios = true;
+          }
         } finally {
           encolandoSync = false;
           await emitirEstadoSync();
@@ -2036,7 +2462,11 @@ export async function notificarCambioLocalSync(params: {
         let huboCambios = false;
         try {
           const res = await procesarColaEnvio();
-          huboCambios = res.huboCambiosLocales;
+          if (res.huboCambiosLocales) huboCambios = true;
+          if (!res.noAutorizado && res.colaVaciada) {
+            const invRes = await bajarInventarioDelServidor();
+            if (invRes.huboCambiosLocales) huboCambios = true;
+          }
         } finally {
           encolandoSync = false;
           await emitirEstadoSync();
@@ -2087,7 +2517,11 @@ export async function notificarCambioLocalSync(params: {
         let huboCambios = false;
         try {
           const res = await procesarColaEnvio();
-          huboCambios = res.huboCambiosLocales;
+          if (res.huboCambiosLocales) huboCambios = true;
+          if (!res.noAutorizado && res.colaVaciada) {
+            const invRes = await bajarInventarioDelServidor();
+            if (invRes.huboCambiosLocales) huboCambios = true;
+          }
         } finally {
           encolandoSync = false;
           await emitirEstadoSync();
@@ -2149,7 +2583,11 @@ export async function notificarCambioLocalSync(params: {
         let huboCambios = false;
         try {
           const res = await procesarColaEnvio();
-          huboCambios = res.huboCambiosLocales;
+          if (res.huboCambiosLocales) huboCambios = true;
+          if (!res.noAutorizado && res.colaVaciada) {
+            const invRes = await bajarInventarioDelServidor();
+            if (invRes.huboCambiosLocales) huboCambios = true;
+          }
         } finally {
           encolandoSync = false;
           await emitirEstadoSync();
@@ -2412,6 +2850,147 @@ export async function subirInventarioInicial(
   }
 
   return { total, subidos, yaExistian, errores };
+}
+
+export async function compararStockConServidor(
+  usuario: UsuarioSesion
+): Promise<ResultadoComparacionStock> {
+  if (usuario.rol !== 'DUENO') {
+    throw new Error('Solo el Dueño puede comparar el stock con el servidor.');
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('Necesitas conexión a internet para comparar el stock.');
+  }
+  if (!leerSesionServidor()?.token) {
+    throw new Error('Tu sesión expiró. Vuelve a entrar.');
+  }
+
+  const resp = await apiFetch('/stock', {
+    method: 'GET',
+    cache: 'no-store',
+  });
+
+  if (resp.status === 401) {
+    throw new Error('Tu sesión expiró. Vuelve a entrar.');
+  }
+  if (resp.status === 403) {
+    throw new Error('No tienes permiso para consultar el stock del servidor.');
+  }
+  if (!resp.ok) {
+    throw new Error('No se pudo consultar el stock del servidor.');
+  }
+
+  const body = (await resp.json().catch(() => null)) as
+    | {
+        stock?: Array<{
+          producto_id?: unknown;
+          lote?: unknown;
+          fecha_vencimiento?: unknown;
+          cantidad_milesimas?: unknown;
+        }>;
+      }
+    | Array<{
+        producto_id?: unknown;
+        lote?: unknown;
+        fecha_vencimiento?: unknown;
+        cantidad_milesimas?: unknown;
+      }>
+    | null;
+
+  const filasServidor = Array.isArray(body)
+    ? body
+    : Array.isArray(body?.stock)
+      ? body.stock
+      : [];
+
+  const db = await abrirDB();
+  const tx = db.transaction([APP_STORE_PRODUCTOS, APP_STORE_MOVIMIENTOS_INVENTARIO], 'readonly');
+  const [productos, movimientos] = await Promise.all([
+    reqToPromise<Producto[]>(tx.objectStore(APP_STORE_PRODUCTOS).getAll()),
+    reqToPromise<MovimientoInventario[]>(
+      tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO).getAll()
+    ),
+  ]);
+
+  const productoPorId = new Map(productos.map((p) => [p.id, p]));
+  const lotesLocales = calcularLotesPorProducto(movimientos);
+
+  const localPorClave = new Map<
+    string,
+    { producto_id: string; lote: string; cantidad_milesimas: number }
+  >();
+  for (const [productoId, lotes] of lotesLocales.entries()) {
+    for (const l of lotes) {
+      if (l.cantidad_milesimas <= 0) continue;
+      const loteNorm = l.lote.trim() || 'GENERAL';
+      const clave = `${productoId}\u0000${loteNorm}`;
+      const previo = localPorClave.get(clave);
+      localPorClave.set(clave, {
+        producto_id: productoId,
+        lote: loteNorm,
+        cantidad_milesimas: (previo?.cantidad_milesimas ?? 0) + l.cantidad_milesimas,
+      });
+    }
+  }
+
+  const servidorPorClave = new Map<
+    string,
+    { producto_id: string; lote: string; cantidad_milesimas: number }
+  >();
+  for (const fila of filasServidor) {
+    if (!fila || typeof fila.producto_id !== 'string' || !fila.producto_id) continue;
+    const cant =
+      typeof fila.cantidad_milesimas === 'number' && Number.isFinite(fila.cantidad_milesimas)
+        ? Math.trunc(fila.cantidad_milesimas)
+        : 0;
+    if (cant === 0) continue;
+    const loteNorm =
+      typeof fila.lote === 'string' && fila.lote.trim() ? fila.lote.trim() : 'GENERAL';
+    const clave = `${fila.producto_id}\u0000${loteNorm}`;
+    const previo = servidorPorClave.get(clave);
+    servidorPorClave.set(clave, {
+      producto_id: fila.producto_id,
+      lote: loteNorm,
+      cantidad_milesimas: (previo?.cantidad_milesimas ?? 0) + cant,
+    });
+  }
+
+  const todasLasClaves = new Set<string>([
+    ...localPorClave.keys(),
+    ...servidorPorClave.keys(),
+  ]);
+
+  const diferencias: DiferenciaStockServidor[] = [];
+  for (const clave of todasLasClaves) {
+    const local = localPorClave.get(clave);
+    const servidor = servidorPorClave.get(clave);
+    const localMilesimas = local?.cantidad_milesimas ?? 0;
+    const servidorMilesimas = servidor?.cantidad_milesimas ?? 0;
+    if (localMilesimas !== servidorMilesimas) {
+      const productoId = local?.producto_id ?? servidor?.producto_id ?? '';
+      const lote = local?.lote ?? servidor?.lote ?? 'GENERAL';
+      const prod = productoPorId.get(productoId);
+      diferencias.push({
+        producto_id: productoId,
+        producto_nombre: prod?.nombre ?? productoId,
+        unidad: prod?.unidad ?? 'unidad',
+        lote,
+        local_milesimas: localMilesimas,
+        servidor_milesimas: servidorMilesimas,
+      });
+    }
+  }
+
+  diferencias.sort((a, b) => {
+    const cmpNombre = a.producto_nombre.localeCompare(b.producto_nombre, 'es');
+    if (cmpNombre !== 0) return cmpNombre;
+    return a.lote.localeCompare(b.lote, 'es');
+  });
+
+  return {
+    coincide: diferencias.length === 0,
+    diferencias,
+  };
 }
 
 // Registrar el manejador en indexedDb.ts sin crear dependencias circulares

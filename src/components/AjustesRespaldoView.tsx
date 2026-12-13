@@ -32,6 +32,7 @@ import {
 } from '../db/indexedDb';
 import { calcularSaldoCaja } from '../lib/caja';
 import {
+  formatearCantidad,
   formatearCentavos,
   formatearMoneda,
   obtenerFechaHoraLocal,
@@ -52,6 +53,7 @@ import {
   type PasoRedondeoCup,
 } from '../lib/preciosSugeridos';
 import {
+  compararStockConServidor,
   leerEstadoAjustesSync,
   listarEnviosRechazados,
   reintentarEnvioRechazado,
@@ -62,6 +64,7 @@ import {
   type EnvioRechazadoInfo,
   type EstadoAjustesSync,
   type ProgresoSubidaCatalogo,
+  type ResultadoComparacionStock,
   type ResultadoSubidaCatalogo,
 } from '../lib/sincronizacion';
 import {
@@ -255,6 +258,9 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   });
   const [enviosRechazados, setEnviosRechazados] = useState<EnvioRechazadoInfo[]>([]);
   const [reintentandoClave, setReintentandoClave] = useState<string | null>(null);
+  const [comparandoStock, setComparandoStock] = useState(false);
+  const [resultadoComparacionStock, setResultadoComparacionStock] =
+    useState<ResultadoComparacionStock | null>(null);
 
   useEffect(() => {
     let activo = true;
@@ -829,6 +835,20 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     }
   };
 
+  const manejarCompararStock = async () => {
+    setComparandoStock(true);
+    setResultadoComparacionStock(null);
+    setMensaje(null);
+    try {
+      const res = await compararStockConServidor(usuario);
+      setResultadoComparacionStock(res);
+    } catch (err) {
+      mostrarErr(err);
+    } finally {
+      setComparandoStock(false);
+    }
+  };
+
   return (
     <div className="h-full overflow-y-auto overflow-x-hidden px-3 py-3 space-y-4 pb-8">
       {mensaje && (
@@ -1261,6 +1281,73 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
               )}
             </div>
           )}
+
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+            <button
+              type="button"
+              disabled={
+                procesando || subiendoCatalogo || subiendoInventario || comparandoStock
+              }
+              onClick={() => void manejarCompararStock()}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-4 w-4 ${comparandoStock ? 'animate-spin' : ''}`} />
+              <span>
+                {comparandoStock ? 'Comparando stock...' : 'Comparar stock con el servidor'}
+              </span>
+            </button>
+
+            {resultadoComparacionStock && (
+              <div
+                className={`rounded-xl border p-3 text-xs space-y-2 ${
+                  resultadoComparacionStock.coincide
+                    ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30'
+                    : 'border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30'
+                }`}
+              >
+                {resultadoComparacionStock.coincide ? (
+                  <p className="font-bold text-emerald-700 dark:text-emerald-400">
+                    Coincide ✔
+                  </p>
+                ) : (
+                  <>
+                    <p className="font-bold text-amber-800 dark:text-amber-300">
+                      Se encontraron {resultadoComparacionStock.diferencias.length}{' '}
+                      {resultadoComparacionStock.diferencias.length === 1
+                        ? 'diferencia'
+                        : 'diferencias'}
+                      :
+                    </p>
+                    <div className="divide-y divide-amber-200/80 dark:divide-amber-900/70 max-h-64 overflow-y-auto">
+                      {resultadoComparacionStock.diferencias.map((diff) => (
+                        <div
+                          key={`${diff.producto_id}::${diff.lote}`}
+                          className="py-1.5 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-bold text-slate-900 dark:text-white truncate">
+                              {diff.producto_nombre}
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                              Lote: {diff.lote}
+                            </p>
+                          </div>
+                          <div className="text-right tabular-nums shrink-0">
+                            <p className="text-slate-800 dark:text-slate-200 font-semibold">
+                              Local: {formatearCantidad(diff.local_milesimas, diff.unidad)}
+                            </p>
+                            <p className="text-amber-800 dark:text-amber-300 font-semibold">
+                              Servidor: {formatearCantidad(diff.servidor_milesimas, diff.unidad)}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </section>
       )}
 

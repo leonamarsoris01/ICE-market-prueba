@@ -438,6 +438,13 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
       {/* Contenido por sub-pestaña */}
       <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5 pb-6">
+        {subTab === 'PRODUCTOS' && productosFiltrados.length === 0 && (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+            {productos.length === 0
+              ? 'No hay productos registrados todavía.'
+              : 'No hay productos que coincidan con la búsqueda.'}
+          </div>
+        )}
         {subTab === 'PRODUCTOS' &&
           productosFiltrados.map((p) => {
             const stock = stockMapa.get(p.id) ?? 0;
@@ -645,18 +652,23 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   Producto
                 </label>
                 <select
-                  value={conteoProdId}
+                  value={productoConteo?.id ?? ''}
                   onChange={(e) => {
                     setConteoProdId(e.target.value);
                     setConteoTexto('');
                   }}
-                  className="w-full min-h-[46px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-semibold text-slate-900 dark:text-white"
+                  disabled={productos.length === 0}
+                  className="w-full min-h-[46px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-semibold text-slate-900 dark:text-white disabled:opacity-50"
                 >
-                  {productos.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.nombre} ({p.unidad})
-                    </option>
-                  ))}
+                  {productos.length === 0 ? (
+                    <option value="">Sin productos disponibles</option>
+                  ) : (
+                    productos.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.nombre} ({p.unidad})
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
 
@@ -737,8 +749,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
               <button
                 type="submit"
-                disabled={guardando}
-                className="w-full min-h-[50px] rounded-xl bg-emerald-600 text-sm font-extrabold text-white"
+                disabled={guardando || !productoConteo}
+                className="w-full min-h-[50px] rounded-xl bg-emerald-600 text-sm font-extrabold text-white disabled:opacity-50"
               >
                 {guardando ? 'Ajustando...' : 'Registrar conteo y ajustar stock'}
               </button>
