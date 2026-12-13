@@ -1096,22 +1096,20 @@ export async function registrarConteoFisico(params: {
         for (const mov of todosMovs) {
           if (mov.estado !== 'ACTIVO' || mov.producto_id !== prod.id) continue;
           const loteKey = mov.lote?.trim() || 'GENERAL';
-          const vencKey = mov.fecha_vencimiento || '';
-          const clave = `${loteKey}::${vencKey}`;
 
-          const prevAny = recenciaCualquieraPorLote.get(clave);
+          const prevAny = recenciaCualquieraPorLote.get(loteKey);
           if (!prevAny || mov.creado_en > prevAny) {
-            recenciaCualquieraPorLote.set(clave, mov.creado_en);
+            recenciaCualquieraPorLote.set(loteKey, mov.creado_en);
           }
           if (mov.signo === 1) {
-            const prevIng = recenciaIngresoPorLote.get(clave);
+            const prevIng = recenciaIngresoPorLote.get(loteKey);
             if (!prevIng || mov.creado_en > prevIng) {
-              recenciaIngresoPorLote.set(clave, mov.creado_en);
+              recenciaIngresoPorLote.set(loteKey, mov.creado_en);
             }
             if (mov.tipo === 'ENTRADA') {
-              const prevEnt = recenciaEntradaPorLote.get(clave);
+              const prevEnt = recenciaEntradaPorLote.get(loteKey);
               if (!prevEnt || mov.creado_en > prevEnt) {
-                recenciaEntradaPorLote.set(clave, mov.creado_en);
+                recenciaEntradaPorLote.set(loteKey, mov.creado_en);
               }
             }
           }
@@ -1122,10 +1120,9 @@ export async function registrarConteoFisico(params: {
         let mejorFecha = '';
 
         for (const cand of lotesDisponibles) {
-          const clave = `${cand.lote}::${cand.fecha_vencimiento || ''}`;
-          const fechaEnt = recenciaEntradaPorLote.get(clave);
-          const fechaIng = recenciaIngresoPorLote.get(clave);
-          const fechaAny = recenciaCualquieraPorLote.get(clave) ?? '';
+          const fechaEnt = recenciaEntradaPorLote.get(cand.lote);
+          const fechaIng = recenciaIngresoPorLote.get(cand.lote);
+          const fechaAny = recenciaCualquieraPorLote.get(cand.lote) ?? '';
 
           const prioridad = fechaEnt ? 3 : fechaIng ? 2 : 1;
           const fechaOrden = fechaEnt ?? fechaIng ?? fechaAny;

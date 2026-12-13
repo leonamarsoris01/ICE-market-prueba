@@ -19,6 +19,7 @@ import {
 } from '../db/indexedDb';
 import {
   calcularDiferenciaCostoCupCentavos,
+  calcularLotesNegativosPorProducto,
   calcularLotesPorProducto,
   calcularStockPorProducto,
 } from '../lib/calculos';
@@ -116,6 +117,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         hoy
       ),
     [movimientos, configuracion.dias_alerta_vencimiento, hoy]
+  );
+  const lotesNegativosMapa = useMemo(
+    () => calcularLotesNegativosPorProducto(movimientos),
+    [movimientos]
   );
 
   const alertas = useMemo(() => {
@@ -449,6 +454,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
           productosFiltrados.map((p) => {
             const stock = stockMapa.get(p.id) ?? 0;
             const lotes = lotesMapa.get(p.id) ?? [];
+            const lotesNegativos = lotesNegativosMapa.get(p.id) ?? [];
             const precioCup = convertirACupCentavos(
               p.precio_venta_centavos,
               p.moneda_precio,
@@ -502,7 +508,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   </div>
                 </div>
 
-                {lotes.length > 0 && (
+                {(lotes.length > 0 || lotesNegativos.length > 0) && (
                   <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
                     {lotes.map((l) => (
                       <div
@@ -522,6 +528,19 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                                 : 'text-slate-700 dark:text-slate-300'
                           }`}
                         >
+                          {formatearCantidad(l.cantidad_milesimas, p.unidad)}
+                        </span>
+                      </div>
+                    ))}
+                    {lotesNegativos.map((l) => (
+                      <div
+                        key={`neg-${l.lote}`}
+                        className="flex items-center justify-between text-xs tabular-nums"
+                      >
+                        <span className="text-red-600 dark:text-red-400">
+                          Lote {l.lote} · Saldo negativo
+                        </span>
+                        <span className="font-bold text-red-600 dark:text-red-400">
                           {formatearCantidad(l.cantidad_milesimas, p.unidad)}
                         </span>
                       </div>

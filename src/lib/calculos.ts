@@ -48,12 +48,17 @@ export function calcularLotesPorProducto(
   for (const mov of movimientos) {
     if (mov.estado !== 'ACTIVO') continue;
     const loteKey = mov.lote?.trim() || 'GENERAL';
-    const vencKey = mov.fecha_vencimiento || '';
-    const clave = `${mov.producto_id}::${loteKey}::${vencKey}`;
+    const clave = `${mov.producto_id}::${loteKey}`;
     const prev = agrupado.get(clave);
     const delta = mov.signo * mov.cantidad_milesimas;
     if (prev) {
       prev.cantidad += delta;
+      if (
+        mov.fecha_vencimiento &&
+        (!prev.fecha_vencimiento || mov.fecha_vencimiento < prev.fecha_vencimiento)
+      ) {
+        prev.fecha_vencimiento = mov.fecha_vencimiento;
+      }
     } else {
       agrupado.set(clave, {
         producto_id: mov.producto_id,
@@ -98,6 +103,59 @@ export function calcularLotesPorProducto(
       if (b.fecha_vencimiento) return 1;
       return a.lote.localeCompare(b.lote);
     });
+  }
+
+  return resultado;
+}
+
+export function calcularLotesNegativosPorProducto(
+  movimientos: MovimientoInventario[]
+): Map<string, LoteCalculado[]> {
+  const agrupado = new Map<
+    string,
+    { producto_id: string; lote: string; fecha_vencimiento: string | null; cantidad: number }
+  >();
+
+  for (const mov of movimientos) {
+    if (mov.estado !== 'ACTIVO') continue;
+    const loteKey = mov.lote?.trim() || 'GENERAL';
+    const clave = `${mov.producto_id}::${loteKey}`;
+    const prev = agrupado.get(clave);
+    const delta = mov.signo * mov.cantidad_milesimas;
+    if (prev) {
+      prev.cantidad += delta;
+      if (
+        mov.fecha_vencimiento &&
+        (!prev.fecha_vencimiento || mov.fecha_vencimiento < prev.fecha_vencimiento)
+      ) {
+        prev.fecha_vencimiento = mov.fecha_vencimiento;
+      }
+    } else {
+      agrupado.set(clave, {
+        producto_id: mov.producto_id,
+        lote: loteKey,
+        fecha_vencimiento: mov.fecha_vencimiento,
+        cantidad: delta,
+      });
+    }
+  }
+
+  const resultado = new Map<string, LoteCalculado[]>();
+  for (const entry of agrupado.values()) {
+    if (entry.cantidad >= 0) continue;
+    const lista = resultado.get(entry.producto_id) ?? [];
+    lista.push({
+      producto_id: entry.producto_id,
+      lote: entry.lote,
+      fecha_vencimiento: entry.fecha_vencimiento,
+      cantidad_milesimas: entry.cantidad,
+      estado_vencimiento: 'SIN_FECHA',
+    });
+    resultado.set(entry.producto_id, lista);
+  }
+
+  for (const lista of resultado.values()) {
+    lista.sort((a, b) => a.lote.localeCompare(b.lote));
   }
 
   return resultado;
