@@ -91,6 +91,7 @@ export function calcularSaldoCaja(
   }
 
   for (const v of ventas) {
+    if (v.importada_servidor) continue;
     const monto = importeNetoVentaEnMoneda(v, moneda);
     if (monto === 0) continue;
 

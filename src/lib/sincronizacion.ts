@@ -6,15 +6,19 @@ import { apiFetch, leerSesionServidor, notificarSesionExpirada } from './servido
 import type {
   Configuracion,
   DatosAnulacion,
+  FormaPago,
   Moneda,
   MovimientoInventario,
+  PagoVenta,
   Producto,
   TasasDetallePorMoneda,
+  TasasSnapshot,
   TipoMovimientoInventario,
   UnidadMedida,
   UsuarioSesion,
   Venta,
   VentaItem,
+  VueltoVenta,
 } from '../types/modelo';
 
 export const SYNC_DB_NAME = 'ice_market_sync';
@@ -159,6 +163,11 @@ let sincronizandoAhora = false;
 let encolandoSync = false;
 let colaPush: Promise<void> = Promise.resolve();
 let bajandoInventarioPromise: Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> | null = null;
+let bajandoVentasPromise: Promise<{
   ok: boolean;
   noAutorizado: boolean;
   huboCambiosLocales: boolean;
@@ -463,6 +472,29 @@ async function guardarFolioServidor(ventaId: string, folio: number): Promise<voi
     folio,
     actualizado_en: new Date().toISOString(),
   } satisfies RegistroFolioServidor);
+  await txDone(tx);
+}
+
+async function guardarFoliosServidorBatch(
+  entries: Array<{ venta_id: string; folio: number }>
+): Promise<void> {
+  if (entries.length === 0) return;
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_FOLIOS_SERVIDOR], 'readwrite');
+  const store = tx.objectStore(STORE_FOLIOS_SERVIDOR);
+  const actuales = await reqToPromise<RegistroFolioServidor[]>(store.getAll());
+  const folioActualPorId = new Map(actuales.map((r) => [r.venta_id, r.folio]));
+  const ahora = new Date().toISOString();
+
+  for (const entry of entries) {
+    if (folioActualPorId.get(entry.venta_id) === entry.folio) continue;
+    store.put({
+      venta_id: entry.venta_id,
+      folio: entry.folio,
+      actualizado_en: ahora,
+    } satisfies RegistroFolioServidor);
+    folioActualPorId.set(entry.venta_id, entry.folio);
+  }
   await txDone(tx);
 }
 
@@ -2014,13 +2046,15 @@ async function ejecutarBajadaInventarioDelServidor(): Promise<{
       const movStore = tx.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO);
       const ventasStore = tx.objectStore(APP_STORE_VENTAS);
 
-      const [movKeysRaw, ventaKeysRaw] = await Promise.all([
+      const [movKeysRaw, ventasExistentes] = await Promise.all([
         reqToPromise<IDBValidKey[]>(movStore.getAllKeys()),
-        reqToPromise<IDBValidKey[]>(ventasStore.getAllKeys()),
+        reqToPromise<Venta[]>(ventasStore.getAll()),
       ]);
 
       const movIdsExistentes = new Set(movKeysRaw.map((k) => String(k)));
-      const ventaIdsExistentes = new Set(ventaKeysRaw.map((k) => String(k)));
+      const ventaLocalesExistentes = new Set(
+        ventasExistentes.filter((v) => !v.importada_servidor).map((v) => v.id)
+      );
 
       // 1. Primero aplicar todos los movimientos
       for (const rawMov of todosMovimientos) {
@@ -2030,7 +2064,7 @@ async function ejecutarBajadaInventarioDelServidor(): Promise<{
         if (movIdsExistentes.has(mov.id)) {
           continue;
         }
-        if (mov.tipo === 'VENTA' && mov.venta_id && ventaIdsExistentes.has(mov.venta_id)) {
+        if (mov.tipo === 'VENTA' && mov.venta_id && ventaLocalesExistentes.has(mov.venta_id)) {
           continue;
         }
         if (mov.id.startsWith('ini-') && inventarioInicialSubido) {
@@ -2137,6 +2171,382 @@ export function bajarInventarioDelServidor(): Promise<{
   });
 
   return bajandoInventarioPromise;
+}
+
+const LIMITE_BAJADA_VENTAS = 100;
+
+interface ServidorVentaAnulacionSync {
+  motivo?: unknown;
+  usuario_id?: unknown;
+  usuario_nombre?: unknown;
+  fecha?: unknown;
+  hora?: unknown;
+  anulado_en?: unknown;
+}
+
+interface ServidorVentaItemSync {
+  id?: unknown;
+  producto_id?: unknown;
+  producto_nombre_snapshot?: unknown;
+  unidad_snapshot?: unknown;
+  cantidad_milesimas?: unknown;
+  moneda_precio_snapshot?: unknown;
+  precio_unitario_centavos?: unknown;
+  costo_unitario_cup_centavos?: unknown;
+  subtotal_cup_centavos?: unknown;
+  lote?: unknown;
+}
+
+interface ServidorVentaPagoSync {
+  id?: unknown;
+  forma_pago?: unknown;
+  moneda?: unknown;
+  importe_recibido_centavos?: unknown;
+  tasa_usada_cup_centavos?: unknown;
+  equivalente_cup_centavos?: unknown;
+}
+
+interface ServidorVentaVueltoSync {
+  moneda?: unknown;
+  forma_pago?: unknown;
+  importe_centavos?: unknown;
+  tasa_usada_cup_centavos?: unknown;
+  equivalente_cup_centavos?: unknown;
+}
+
+interface ServidorVentaSync {
+  id?: unknown;
+  folio?: unknown;
+  creado_en?: unknown;
+  fecha?: unknown;
+  hora?: unknown;
+  usuario_id?: unknown;
+  usuario_nombre?: unknown;
+  rol?: unknown;
+  moneda_principal_cobro?: unknown;
+  es_pago_mixto?: unknown;
+  pagos?: unknown;
+  vuelto?: unknown;
+  tasas_snapshot?: unknown;
+  total_cup_centavos?: unknown;
+  costo_total_cup_centavos?: unknown;
+  estado?: unknown;
+  anulacion?: unknown;
+  items?: unknown;
+}
+
+function normalizarUnidadSync(raw: unknown): UnidadMedida {
+  switch (raw) {
+    case 'unidad':
+    case 'libra':
+    case 'kg':
+    case 'litro':
+    case 'caja':
+      return raw;
+    default:
+      return 'unidad';
+  }
+}
+
+function normalizarFormaPagoSync(raw: unknown): FormaPago {
+  return raw === 'TRANSFERENCIA' ? 'TRANSFERENCIA' : 'EFECTIVO';
+}
+
+function enteroSync(raw: unknown, defecto = 0): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.trunc(raw) : defecto;
+}
+
+function construirTasasSnapshotSync(raw: unknown): TasasSnapshot {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  return {
+    CUP: enteroSync(obj?.CUP, 100) || 100,
+    USD: enteroSync(obj?.USD, 0),
+    EUR: enteroSync(obj?.EUR, 0),
+    MLC: enteroSync(obj?.MLC, 0),
+  };
+}
+
+function construirDatosAnulacionVentaServidor(
+  raw: unknown,
+  fechaRespaldoIso: string
+): DatosAnulacion {
+  const obj =
+    raw && typeof raw === 'object' ? (raw as ServidorVentaAnulacionSync) : {};
+  const anuladoEn =
+    typeof obj.anulado_en === 'string' && Number.isFinite(Date.parse(obj.anulado_en))
+      ? obj.anulado_en
+      : fechaRespaldoIso;
+  const fallback = obtenerFechaHoraLocal(new Date(anuladoEn));
+
+  return {
+    motivo: typeof obj.motivo === 'string' ? obj.motivo : '',
+    usuario_id: typeof obj.usuario_id === 'string' ? obj.usuario_id : '',
+    usuario_nombre: typeof obj.usuario_nombre === 'string' ? obj.usuario_nombre : '',
+    fecha: typeof obj.fecha === 'string' && obj.fecha ? obj.fecha : fallback.fecha,
+    hora: typeof obj.hora === 'string' && obj.hora ? obj.hora : fallback.hora,
+    anulado_en: anuladoEn,
+  };
+}
+
+function construirVentaImportadaDesdeServidor(
+  raw: ServidorVentaSync,
+  folioLocal: number
+): { venta: Venta; items: VentaItem[] } | null {
+  if (typeof raw.id !== 'string' || !raw.id) return null;
+
+  const creadoEn =
+    typeof raw.creado_en === 'string' && Number.isFinite(Date.parse(raw.creado_en))
+      ? raw.creado_en
+      : new Date().toISOString();
+  const fallback = obtenerFechaHoraLocal(new Date(creadoEn));
+  const fecha = typeof raw.fecha === 'string' && raw.fecha ? raw.fecha : fallback.fecha;
+  const hora = typeof raw.hora === 'string' && raw.hora ? raw.hora : fallback.hora;
+
+  const rawPagos = Array.isArray(raw.pagos) ? (raw.pagos as ServidorVentaPagoSync[]) : [];
+  const pagos: PagoVenta[] = rawPagos.map((p, idx) => ({
+    id: typeof p?.id === 'string' && p.id ? p.id : `${raw.id}-pago-${idx}`,
+    forma_pago: normalizarFormaPagoSync(p?.forma_pago),
+    moneda: normalizarMonedaSync(p?.moneda),
+    importe_recibido_centavos: enteroSync(p?.importe_recibido_centavos, 0),
+    tasa_usada_cup_centavos: enteroSync(p?.tasa_usada_cup_centavos, 0),
+    equivalente_cup_centavos: enteroSync(p?.equivalente_cup_centavos, 0),
+  }));
+
+  let vuelto: VueltoVenta | null = null;
+  if (raw.vuelto && typeof raw.vuelto === 'object') {
+    const v = raw.vuelto as ServidorVentaVueltoSync;
+    vuelto = {
+      moneda: normalizarMonedaSync(v.moneda),
+      forma_pago: normalizarFormaPagoSync(v.forma_pago),
+      importe_centavos: enteroSync(v.importe_centavos, 0),
+      tasa_usada_cup_centavos: enteroSync(v.tasa_usada_cup_centavos, 0),
+      equivalente_cup_centavos: enteroSync(v.equivalente_cup_centavos, 0),
+    };
+  }
+
+  const estado: Venta['estado'] = raw.estado === 'ANULADA' ? 'ANULADA' : 'COMPLETADA';
+  const anulacion =
+    estado === 'ANULADA' || (raw.anulacion && typeof raw.anulacion === 'object')
+      ? construirDatosAnulacionVentaServidor(raw.anulacion, creadoEn)
+      : null;
+
+  const venta: Venta = {
+    id: raw.id,
+    folio: folioLocal,
+    fecha,
+    hora,
+    creado_en: creadoEn,
+    usuario_id: typeof raw.usuario_id === 'string' ? raw.usuario_id : '',
+    usuario_nombre: typeof raw.usuario_nombre === 'string' ? raw.usuario_nombre : '',
+    moneda_principal_cobro: normalizarMonedaSync(
+      raw.moneda_principal_cobro ?? pagos[0]?.moneda
+    ),
+    es_pago_mixto:
+      typeof raw.es_pago_mixto === 'boolean' ? raw.es_pago_mixto : pagos.length > 1,
+    pagos,
+    vuelto,
+    tasas_snapshot: construirTasasSnapshotSync(raw.tasas_snapshot),
+    total_cup_centavos: enteroSync(raw.total_cup_centavos, 0),
+    costo_total_cup_centavos: enteroSync(raw.costo_total_cup_centavos, 0),
+    estado,
+    anulacion,
+    importada_servidor: true,
+  };
+
+  const rawItems = Array.isArray(raw.items) ? (raw.items as ServidorVentaItemSync[]) : [];
+  const items: VentaItem[] = rawItems
+    .filter((it) => it && typeof it.producto_id === 'string' && it.producto_id)
+    .map((it, idx) => ({
+      id: typeof it.id === 'string' && it.id ? it.id : `${raw.id}-item-${idx}`,
+      venta_id: raw.id as string,
+      producto_id: it.producto_id as string,
+      producto_nombre_snapshot:
+        typeof it.producto_nombre_snapshot === 'string' ? it.producto_nombre_snapshot : '',
+      unidad_snapshot: normalizarUnidadSync(it.unidad_snapshot),
+      cantidad_milesimas: enteroSync(it.cantidad_milesimas, 0),
+      moneda_precio_snapshot: normalizarMonedaSync(it.moneda_precio_snapshot),
+      precio_unitario_centavos: enteroSync(it.precio_unitario_centavos, 0),
+      costo_unitario_cup_centavos: enteroSync(it.costo_unitario_cup_centavos, 0),
+      subtotal_cup_centavos: enteroSync(it.subtotal_cup_centavos, 0),
+    }));
+
+  return { venta, items };
+}
+
+async function ejecutarBajadaVentasDelServidor(
+  usuario?: UsuarioSesion | null
+): Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> {
+  if (!usuario || (usuario.rol !== 'DUENO' && usuario.rol !== 'ADMIN')) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+  if (!leerSesionServidor()?.token) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  let huboCambiosLocales = false;
+
+  try {
+    let antes: number | null = null;
+
+    while (true) {
+      const ruta =
+        antes === null
+          ? `/ventas?limite=${LIMITE_BAJADA_VENTAS}`
+          : `/ventas?limite=${LIMITE_BAJADA_VENTAS}&antes=${encodeURIComponent(String(antes))}`;
+
+      const resp = await apiFetch(ruta, {
+        method: 'GET',
+        cache: 'no-store',
+      });
+
+      if (resp.status === 401) {
+        return { ok: false, noAutorizado: true, huboCambiosLocales };
+      }
+      if (!resp.ok) {
+        return { ok: false, noAutorizado: false, huboCambiosLocales };
+      }
+
+      const body = (await resp.json().catch(() => null)) as {
+        ventas?: unknown;
+      } | null;
+
+      if (!body || !Array.isArray(body.ventas)) {
+        return { ok: false, noAutorizado: false, huboCambiosLocales };
+      }
+
+      const ventasPagina = body.ventas as ServidorVentaSync[];
+      if (ventasPagina.length === 0) {
+        break;
+      }
+
+      const dbApp = await abrirDB();
+      const txApp = dbApp.transaction([APP_STORE_VENTAS, APP_STORE_VENTA_ITEMS], 'readwrite');
+      const ventasStore = txApp.objectStore(APP_STORE_VENTAS);
+      const itemsStore = txApp.objectStore(APP_STORE_VENTA_ITEMS);
+
+      const ventasExistentes = await reqToPromise<Venta[]>(ventasStore.getAll());
+      const ventasPorId = new Map(ventasExistentes.map((v) => [v.id, v]));
+      const foliosUsados = new Set(ventasExistentes.map((v) => v.folio));
+      let siguienteNegativoLibre = -1;
+
+      const asignarFolioImportadoSinChoque = (folioServidor: number | null): number => {
+        if (folioServidor !== null && folioServidor > 0) {
+          const candidato = -Math.trunc(folioServidor);
+          if (!foliosUsados.has(candidato)) {
+            foliosUsados.add(candidato);
+            return candidato;
+          }
+        }
+        while (foliosUsados.has(siguienteNegativoLibre)) {
+          siguienteNegativoLibre--;
+        }
+        const elegido = siguienteNegativoLibre;
+        foliosUsados.add(elegido);
+        siguienteNegativoLibre--;
+        return elegido;
+      };
+
+      let todasNuevasEnPagina = true;
+      let minFolioPagina: number | null = null;
+      const foliosARegistrar: Array<{ venta_id: string; folio: number }> = [];
+
+      for (const rawVenta of ventasPagina) {
+        if (!rawVenta || typeof rawVenta.id !== 'string' || !rawVenta.id) continue;
+
+        const folioServidor =
+          typeof rawVenta.folio === 'number' && Number.isFinite(rawVenta.folio)
+            ? Math.trunc(rawVenta.folio)
+            : null;
+        if (folioServidor !== null) {
+          minFolioPagina =
+            minFolioPagina === null ? folioServidor : Math.min(minFolioPagina, folioServidor);
+        }
+
+        const existente = ventasPorId.get(rawVenta.id);
+        if (existente) {
+          todasNuevasEnPagina = false;
+          if (rawVenta.estado === 'ANULADA' && existente.estado !== 'ANULADA') {
+            const anulacion = construirDatosAnulacionVentaServidor(
+              rawVenta.anulacion,
+              existente.creado_en
+            );
+            const actualizada: Venta = {
+              ...existente,
+              estado: 'ANULADA',
+              anulacion,
+            };
+            ventasStore.put(actualizada);
+            ventasPorId.set(actualizada.id, actualizada);
+            huboCambiosLocales = true;
+          }
+          if (folioServidor !== null) {
+            foliosARegistrar.push({ venta_id: rawVenta.id, folio: folioServidor });
+          }
+          continue;
+        }
+
+        const folioLocal = asignarFolioImportadoSinChoque(folioServidor);
+        const construida = construirVentaImportadaDesdeServidor(rawVenta, folioLocal);
+        if (!construida) continue;
+
+        ventasStore.put(construida.venta);
+        for (const item of construida.items) {
+          itemsStore.put(item);
+        }
+        ventasPorId.set(construida.venta.id, construida.venta);
+        if (folioServidor !== null) {
+          foliosARegistrar.push({ venta_id: construida.venta.id, folio: folioServidor });
+        }
+        huboCambiosLocales = true;
+      }
+
+      await txDone(txApp);
+
+      if (foliosARegistrar.length > 0) {
+        await guardarFoliosServidorBatch(foliosARegistrar);
+      }
+
+      if (ventasPagina.length < LIMITE_BAJADA_VENTAS || !todasNuevasEnPagina) {
+        break;
+      }
+      if (minFolioPagina === null || (antes !== null && minFolioPagina >= antes)) {
+        break;
+      }
+      antes = minFolioPagina;
+    }
+
+    return { ok: true, noAutorizado: false, huboCambiosLocales };
+  } catch {
+    return { ok: false, noAutorizado: false, huboCambiosLocales };
+  }
+}
+
+export function bajarVentasDelServidor(
+  usuario?: UsuarioSesion | null
+): Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> {
+  if (!usuario || (usuario.rol !== 'DUENO' && usuario.rol !== 'ADMIN')) {
+    return Promise.resolve({ ok: true, noAutorizado: false, huboCambiosLocales: false });
+  }
+  if (bajandoVentasPromise) {
+    return bajandoVentasPromise;
+  }
+
+  bajandoVentasPromise = ejecutarBajadaVentasDelServidor(usuario).finally(() => {
+    bajandoVentasPromise = null;
+  });
+
+  return bajandoVentasPromise;
 }
 
 export async function reintentarEnvioRechazado(clave: string): Promise<void> {
@@ -2358,6 +2768,10 @@ export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<
 
         const invRes = await bajarInventarioDelServidor();
         if (invRes.huboCambiosLocales) huboCambiosTotales = true;
+        if (invRes.noAutorizado) return;
+
+        const ventasBajadaRes = await bajarVentasDelServidor(usuario);
+        if (ventasBajadaRes.huboCambiosLocales) huboCambiosTotales = true;
       } finally {
         sincronizandoAhora = false;
         await emitirEstadoSync();
@@ -2387,7 +2801,7 @@ export async function notificarCambioLocalSync(params: {
     let huboEncolado = false;
     for (const ventaId of idsUnicos) {
       const { venta } = await leerDatosLocalesVenta(ventaId);
-      if (!venta) continue;
+      if (!venta || venta.importada_servidor) continue;
       if (Number.isFinite(corteMs) && Date.parse(venta.creado_en) <= corteMs) {
         continue;
       }

@@ -159,7 +159,7 @@ export function calcularCubetasCajaParaFecha(params: {
   }
 
   for (const v of ventas) {
-    if (v.estado !== 'COMPLETADA' || v.fecha !== fecha) continue;
+    if (v.importada_servidor || v.estado !== 'COMPLETADA' || v.fecha !== fecha) continue;
     for (const pago of v.pagos) {
       const cubeta = mapa.get(claveCubeta(pago.moneda, pago.forma_pago));
       if (cubeta) {

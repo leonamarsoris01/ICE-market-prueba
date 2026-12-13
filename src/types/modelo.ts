@@ -157,6 +157,7 @@ export interface Venta {
   costo_total_cup_centavos: number;
   estado: 'COMPLETADA' | 'ANULADA';
   anulacion: DatosAnulacion | null;
+  importada_servidor?: boolean;
 }
 
 export interface VentaItem {

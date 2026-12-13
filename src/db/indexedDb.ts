@@ -307,7 +307,10 @@ export async function cargarEstadoCompleto(): Promise<SnapshotEstadoApp> {
   return {
     configuracion: configs[0],
     productos: productos.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es')),
-    ventas: ventas.sort((a, b) => b.folio - a.folio),
+    ventas: ventas.sort((a, b) => {
+      const cmp = b.creado_en.localeCompare(a.creado_en);
+      return cmp !== 0 ? cmp : b.folio - a.folio;
+    }),
     ventaItems,
     movimientosInventario: movimientosInventario.sort((a, b) =>
       b.creado_en.localeCompare(a.creado_en)
