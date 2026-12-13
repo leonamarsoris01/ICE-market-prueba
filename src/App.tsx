@@ -103,6 +103,7 @@ export default function App() {
     movimientosPendientes: 0,
     enviosRechazados: 0,
     ultimaBajadaEn: null,
+    tieneCorte: true,
   });
   const [foliosServidor, setFoliosServidor] = useState<Record<string, number>>({});
   const [avisoSync, setAvisoSync] = useState<AvisoSync | null>(null);
@@ -391,12 +392,17 @@ export default function App() {
     );
   }
   const hayPendientesSync = partesPendientes.length > 0;
+  const hayColaSinCorte =
+    !syncEstado.tieneCorte &&
+    (syncEstado.ventasPendientes > 0 || syncEstado.movimientosPendientes > 0);
   const textoIndicadorSync = !isOnline
     ? hayPendientesSync
       ? `Sin conexión (${partesPendientes.join(', ')})`
       : 'Sin conexión'
     : hayPendientesSync
-      ? `Pendiente: ${partesPendientes.join(', ')}`
+      ? `Pendiente: ${partesPendientes.join(', ')}${
+          hayColaSinCorte ? ' · falta subir inventario inicial (Ajustes)' : ''
+        }`
       : syncEstado.ultimaBajadaEn
         ? `Sincronizado ${formatearHoraSync(syncEstado.ultimaBajadaEn)}`
         : syncEstado.sincronizando

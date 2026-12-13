@@ -100,6 +100,7 @@ export interface EstadoSync {
   movimientosPendientes: number;
   enviosRechazados: number;
   ultimaBajadaEn: string | null;
+  tieneCorte: boolean;
 }
 
 export interface EnvioRechazadoInfo {
@@ -665,13 +666,14 @@ export async function listarEnviosRechazados(): Promise<EnvioRechazadoInfo[]> {
 }
 
 export async function obtenerEstadoSync(): Promise<EstadoSync> {
-  const [pendientes, colaConteo] = await Promise.all([
+  const [pendientes, colaConteo, corteEn] = await Promise.all([
     contarPendientesSync().catch(() => 0),
     contarColaEnvioPorEstado().catch(() => ({
       ventasPendientes: 0,
       movimientosPendientes: 0,
       rechazadas: 0,
     })),
+    leerCorteEn().catch(() => null),
   ]);
   return {
     sincronizando: sincronizandoAhora || encolandoSync,
@@ -680,6 +682,7 @@ export async function obtenerEstadoSync(): Promise<EstadoSync> {
     movimientosPendientes: colaConteo.movimientosPendientes,
     enviosRechazados: colaConteo.rechazadas,
     ultimaBajadaEn: leerUltimaBajadaEn(),
+    tieneCorte: Boolean(corteEn),
   };
 }
 

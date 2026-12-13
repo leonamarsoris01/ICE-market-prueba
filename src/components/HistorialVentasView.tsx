@@ -452,12 +452,16 @@ export const HistorialVentasView: React.FC<HistorialVentasViewProps> = ({
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900 dark:text-white">
-                      <span className="tabular-nums">Venta #{v.folio}</span>
-                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-                        {foliosServidor?.[v.id] !== undefined
-                          ? `· Servidor #${foliosServidor[v.id]}`
-                          : '· Pendiente de envío'}
-                      </span>
+                      {foliosServidor?.[v.id] !== undefined ? (
+                        <span className="tabular-nums">Servidor #{foliosServidor[v.id]}</span>
+                      ) : (
+                        <>
+                          <span className="tabular-nums">Venta #{v.folio}</span>
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                            · Pendiente de envío
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{v.hora}</span>
                       {v.es_pago_mixto && (
@@ -586,7 +590,11 @@ export const HistorialVentasView: React.FC<HistorialVentasViewProps> = ({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
                 <AlertTriangle className="h-5 w-5" />
-                <h3 className="text-lg font-bold">Anular Venta #{ventaAAnular.folio}</h3>
+                <h3 className="text-lg font-bold">
+                  {foliosServidor?.[ventaAAnular.id] !== undefined
+                    ? `Anular Servidor #${foliosServidor[ventaAAnular.id]}`
+                    : `Anular Venta #${ventaAAnular.folio}`}
+                </h3>
               </div>
               <button
                 type="button"
