@@ -49,14 +49,23 @@ import {
 import { borrarSesionServidor, suscribirSesionExpirada } from './lib/servidor';
 import {
   leerFoliosServidorMapa,
+  leerTurnoActualLocal,
+  leerUltimoCierreTurno,
+  listarEnviosRechazados,
   sincronizarConServidor,
   suscribirAvisosSync,
   suscribirDatosActualizadosSync,
   suscribirEstadoSync,
   type AvisoSync,
+  type EnvioRechazadoInfo,
   type EstadoSync,
 } from './lib/sincronizacion';
-import type { CambioHistorial, UsuarioSesion } from './types/modelo';
+import type {
+  CambioHistorial,
+  TurnoActualLocal,
+  UltimoCierreTurno,
+  UsuarioSesion,
+} from './types/modelo';
 
 const INTERVALO_SYNC_MS = 2 * 60 * 1000;
 
@@ -70,7 +79,7 @@ function formatearHoraSync(iso: string): string {
 }
 
 type PestanaDueno = 'VENDER' | 'VENTAS' | 'STOCK' | 'CAJA' | 'AJUSTES';
-type PestanaVendedor = 'VENDER' | 'PRECIOS';
+type PestanaVendedor = 'VENDER' | 'PRECIOS' | 'CAJA';
 
 export default function App() {
   const [estado, setEstado] = useState<SnapshotEstadoApp | null>(null);
@@ -101,11 +110,16 @@ export default function App() {
     pendientes: 0,
     ventasPendientes: 0,
     movimientosPendientes: 0,
+    cajaPendientes: 0,
+    cierreCajaPendiente: false,
     enviosRechazados: 0,
     ultimaBajadaEn: null,
     tieneCorte: true,
   });
   const [foliosServidor, setFoliosServidor] = useState<Record<string, number>>({});
+  const [turnoActual, setTurnoActual] = useState<TurnoActualLocal | null>(null);
+  const [ultimoCierre, setUltimoCierre] = useState<UltimoCierreTurno | null>(null);
+  const [enviosRechazados, setEnviosRechazados] = useState<EnvioRechazadoInfo[]>([]);
   const [avisoSync, setAvisoSync] = useState<AvisoSync | null>(null);
 
   const estadoRef = useRef<SnapshotEstadoApp | null>(null);
@@ -172,14 +186,21 @@ export default function App() {
 
   const refrescarEstado = useCallback(async () => {
     try {
-      const [snap, hist, foliosMap] = await Promise.all([
+      const u = usuarioRef.current;
+      const [snap, hist, foliosMap, turno, cierre, rechazados] = await Promise.all([
         cargarEstadoCompleto(),
         cargarHistorialCambios().catch(() => [] as CambioHistorial[]),
         leerFoliosServidorMapa(),
+        u ? leerTurnoActualLocal(u.id) : Promise.resolve(null),
+        u ? leerUltimoCierreTurno(u.id, u.rol) : Promise.resolve(null),
+        listarEnviosRechazados(),
       ]);
       setEstado(snap);
       setHistorialCambios(hist);
       setFoliosServidor(foliosMap);
+      setTurnoActual(turno);
+      setUltimoCierre(cierre);
+      setEnviosRechazados(rechazados);
       setAhoraMs(Date.now());
       setErrorCarga(null);
     } catch (err) {
@@ -195,6 +216,16 @@ export default function App() {
       void refrescarEstado();
     });
   }, [refrescarEstado]);
+
+  useEffect(() => {
+    void refrescarEstado();
+  }, [usuario?.id, refrescarEstado]);
+
+  useEffect(() => {
+    void listarEnviosRechazados()
+      .then(setEnviosRechazados)
+      .catch(() => undefined);
+  }, [syncEstado.enviosRechazados]);
 
   const ejecutarActualizacionTasas = useCallback(
     async (esAutomatica: boolean) => {
@@ -391,6 +422,9 @@ export default function App() {
       }`
     );
   }
+  if (syncEstado.cajaPendientes > 0) {
+    partesPendientes.push(`${syncEstado.cajaPendientes} de caja`);
+  }
   const hayPendientesSync = partesPendientes.length > 0;
   const hayColaSinCorte =
     !syncEstado.tieneCorte &&
@@ -419,7 +453,8 @@ export default function App() {
               {estado.configuracion.nombre_mercado}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
-              · {usuario.nombre} ({esDueno ? 'Dueño' : 'Vendedor'})
+              · {usuario.nombre} (
+              {esDueno ? 'Dueño' : usuario.rol === 'ADMIN' ? 'Admin' : 'Vendedor'})
             </span>
           </div>
           <span
@@ -612,6 +647,9 @@ export default function App() {
                 productos={estado.productos}
                 movimientosInventario={estado.movimientosInventario}
                 usuario={usuario}
+                turnoActual={turnoActual}
+                cierrePendiente={syncEstado.cierreCajaPendiente}
+                onIrACaja={() => setTabDueno('CAJA')}
                 onVentaRegistrada={async () => {
                   await refrescarEstado();
                 }}
@@ -639,10 +677,10 @@ export default function App() {
             )}
             {tabDueno === 'CAJA' && (
               <CajaView
-                ventas={estado.ventas}
-                movimientosCaja={estado.movimientosCaja}
-                cierresCaja={estado.cierresCaja}
                 usuario={usuario}
+                turnoActual={turnoActual}
+                ultimoCierre={ultimoCierre}
+                enviosRechazados={enviosRechazados}
                 onRefrescar={refrescarEstado}
               />
             )}
@@ -673,6 +711,9 @@ export default function App() {
                 productos={estado.productos}
                 movimientosInventario={estado.movimientosInventario}
                 usuario={usuario}
+                turnoActual={turnoActual}
+                cierrePendiente={syncEstado.cierreCajaPendiente}
+                onIrACaja={() => setTabVendedor('CAJA')}
                 onVentaRegistrada={async () => {
                   await refrescarEstado();
                 }}
@@ -683,6 +724,15 @@ export default function App() {
                 configuracion={estado.configuracion}
                 productos={estado.productos}
                 movimientosInventario={estado.movimientosInventario}
+              />
+            )}
+            {tabVendedor === 'CAJA' && (
+              <CajaView
+                usuario={usuario}
+                turnoActual={turnoActual}
+                ultimoCierre={ultimoCierre}
+                enviosRechazados={enviosRechazados}
+                onRefrescar={refrescarEstado}
               />
             )}
           </>
@@ -730,11 +780,12 @@ export default function App() {
             })}
           </div>
         ) : (
-          <div className="mx-auto max-w-md grid grid-cols-2 h-15">
+          <div className="mx-auto max-w-md grid grid-cols-3 h-15">
             {(
               [
                 { id: 'VENDER', label: 'Venta Rápida', Icon: ShoppingCart },
                 { id: 'PRECIOS', label: 'Ver Precios', Icon: ClipboardList },
+                { id: 'CAJA', label: 'Caja', Icon: Wallet },
               ] as const
             ).map(({ id, label, Icon }) => {
               const activa = tabVendedor === id;

@@ -344,3 +344,48 @@ export interface LineaCarrito {
   producto: Producto;
   cantidad_milesimas: number;
 }
+
+export type MontosPorMoneda = Record<Moneda, number>;
+
+export type TipoMovimientoTurnoCaja =
+  | 'GASTO_NEGOCIO'
+  | 'PAGO_PROVEEDOR'
+  | 'ENTRADA_EFECTIVO'
+  | 'IMPUESTO'
+  | 'SALARIO'
+  | 'RETIRO_DUENO';
+
+export interface MovimientoTurnoCaja {
+  id: string;
+  tipo: TipoMovimientoTurnoCaja;
+  moneda: Moneda;
+  importe_centavos: number;
+  nota: string;
+  creado_en: string;
+  usuario_id?: string;
+  usuario_nombre?: string;
+  pendiente_envio?: boolean;
+}
+
+export interface TurnoActualLocal {
+  id: string;
+  numero: number | null;
+  usuario_id: string;
+  abierto_en: string;
+  fondo: MontosPorMoneda;
+  estado: 'ABIERTO' | 'CERRANDO';
+  movimientos: MovimientoTurnoCaja[];
+  pendiente_envio?: boolean;
+}
+
+export interface UltimoCierreTurno {
+  turno_id: string;
+  turno_numero: number | null;
+  usuario_id: string;
+  cerrado_en: string;
+  nota: string;
+  esperado: MontosPorMoneda;
+  contado: MontosPorMoneda;
+  diferencia: MontosPorMoneda;
+}
+

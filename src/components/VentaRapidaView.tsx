@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Banknote,
   CheckCircle2,
@@ -33,6 +34,7 @@ import {
   type Moneda,
   type MovimientoInventario,
   type Producto,
+  type TurnoActualLocal,
   type UsuarioSesion,
   type Venta,
 } from '../types/modelo';
@@ -42,6 +44,9 @@ interface VentaRapidaViewProps {
   productos: Producto[];
   movimientosInventario: MovimientoInventario[];
   usuario: UsuarioSesion;
+  turnoActual?: TurnoActualLocal | null;
+  cierrePendiente?: boolean;
+  onIrACaja?: () => void;
   onVentaRegistrada: (venta: Venta) => Promise<void>;
 }
 
@@ -64,8 +69,14 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
   productos,
   movimientosInventario,
   usuario,
+  turnoActual,
+  cierrePendiente = false,
+  onIrACaja,
   onVentaRegistrada,
 }) => {
+  const cajaCerrando = Boolean(cierrePendiente || turnoActual?.estado === 'CERRANDO');
+  const sinTurnoAbierto = turnoActual === null;
+  const bloqueadoPorCaja = cajaCerrando || sinTurnoAbierto;
   const [busqueda, setBusqueda] = useState('');
   const [categoriaActiva, setCategoriaActiva] = useState<string>('Todas');
   const [formaPago, setFormaPago] = useState<FormaPago>('EFECTIVO');
@@ -248,6 +259,14 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
 
   const manejarCobro = async () => {
     if (lineasCarrito.length === 0 || cobrando) return;
+    if (bloqueadoPorCaja) {
+      setErrorCobro(
+        cajaCerrando
+          ? 'Tu caja está cerrándose.'
+          : 'Abre tu caja antes de vender.'
+      );
+      return;
+    }
 
     let pagosInput: PagoEntrada[] = [];
     if (!modoMixto) {
@@ -383,6 +402,29 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
           >
             <X className="h-4 w-4" />
           </button>
+        </div>
+      )}
+
+      {bloqueadoPorCaja && (
+        <div
+          role="status"
+          className="mx-3 mt-2 flex items-center justify-between gap-2.5 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/70 px-3.5 py-2.5 text-amber-950 dark:text-amber-100 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0 text-xs sm:text-sm font-bold">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
+            <span className="truncate">
+              {cajaCerrando ? 'Tu caja está cerrándose' : 'Abre tu caja antes de vender'}
+            </span>
+          </div>
+          {onIrACaja && (
+            <button
+              type="button"
+              onClick={onIrACaja}
+              className="min-h-[34px] px-3 rounded-xl bg-amber-800 dark:bg-amber-600 text-xs font-extrabold text-white shrink-0 whitespace-nowrap"
+            >
+              {sinTurnoAbierto ? 'Abrir caja' : 'Ver caja'}
+            </button>
+          )}
         </div>
       )}
 
@@ -669,12 +711,16 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
 
           <button
             type="button"
-            disabled={lineasCarrito.length === 0 || cobrando}
+            disabled={lineasCarrito.length === 0 || cobrando || bloqueadoPorCaja}
             onClick={() => void manejarCobro()}
             className="flex-1 min-h-[56px] rounded-2xl bg-emerald-600 px-3 text-white font-extrabold text-base sm:text-lg shadow-sm transition active:scale-[0.98] hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 flex items-center justify-center tabular-nums"
           >
             {lineasCarrito.length === 0 ? (
               <span>Toca productos para vender</span>
+            ) : bloqueadoPorCaja ? (
+              <span className="text-sm">
+                {cajaCerrando ? 'Caja cerrándose' : 'Abre caja para cobrar'}
+              </span>
             ) : cobrando ? (
               <span>Registrando...</span>
             ) : modoMixto ? (
@@ -992,15 +1038,19 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
             <div className="p-4 border-t border-slate-100 dark:border-slate-800 pb-safe">
               <button
                 type="button"
-                disabled={cobrando}
+                disabled={cobrando || bloqueadoPorCaja}
                 onClick={() => void manejarCobro()}
-                className="w-full min-h-[56px] rounded-2xl bg-emerald-600 text-white text-base font-extrabold shadow-sm active:scale-[0.98] tabular-nums"
+                className="w-full min-h-[56px] rounded-2xl bg-emerald-600 text-white text-base font-extrabold shadow-sm active:scale-[0.98] disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 tabular-nums"
               >
-                {cobrando
-                  ? 'Registrando...'
-                  : modoMixto
-                    ? `Cobrar mixto · ${formatearMoneda(totalCupCentavos, 'CUP')}`
-                    : `Cobrar ${formatearMoneda(totalEnMonedaPago, monedaPago)}`}
+                {bloqueadoPorCaja
+                  ? cajaCerrando
+                    ? 'Tu caja está cerrándose'
+                    : 'Abre tu caja antes de vender'
+                  : cobrando
+                    ? 'Registrando...'
+                    : modoMixto
+                      ? `Cobrar mixto · ${formatearMoneda(totalCupCentavos, 'CUP')}`
+                      : `Cobrar ${formatearMoneda(totalEnMonedaPago, monedaPago)}`}
               </button>
             </div>
           </div>

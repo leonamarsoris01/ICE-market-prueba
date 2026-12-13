@@ -11,13 +11,11 @@ import {
   Trash2,
   Upload,
   UserPlus,
-  Wallet,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   actualizarConfiguracionPreciosSugeridos,
   actualizarConfiguracionYTasas,
-  anularMovimientoCaja,
   aprobarPreciosProductos,
   borrarProductosDeEjemplo,
   cambiarPinOEstadoUsuario,
@@ -27,10 +25,7 @@ import {
   filtrarProductosDeEjemploBorrables,
   guardarUsuario,
   importarRespaldoJSON,
-  registrarCierreCaja,
-  registrarMovimientoCaja,
 } from '../db/indexedDb';
-import { calcularSaldoCaja } from '../lib/caja';
 import {
   formatearCantidad,
   formatearCentavos,
@@ -68,16 +63,13 @@ import {
   type ResultadoSubidaCatalogo,
 } from '../lib/sincronizacion';
 import {
-  MONEDAS,
   type CambioHistorial,
   type Configuracion,
   type HistorialTasa,
-  type Moneda,
   type MovimientoCaja,
   type Producto,
   type RolUsuario,
   type TasasSnapshot,
-  type TipoMovimientoCaja,
   type Usuario,
   type UsuarioSesion,
   type Venta,
@@ -90,8 +82,8 @@ interface AjustesRespaldoViewProps {
   historialTasas: HistorialTasa[];
   historialCambios: CambioHistorial[];
   usuarios: Usuario[];
-  ventas: Venta[];
-  movimientosCaja: MovimientoCaja[];
+  ventas?: Venta[];
+  movimientosCaja?: MovimientoCaja[];
   productos: Producto[];
   ventaItems: VentaItem[];
   usuario: UsuarioSesion;
@@ -100,41 +92,6 @@ interface AjustesRespaldoViewProps {
   onActualizarTasaAhora: () => Promise<void>;
   enfocarManualNonce?: number;
   onRefrescar: () => Promise<void>;
-}
-
-const TIPOS_MOVIMIENTO_AJUSTES: Array<{
-  id: Extract<TipoMovimientoCaja, 'FONDO_INICIAL' | 'INGRESO' | 'EGRESO' | 'RETIRO_DUENO'>;
-  label: string;
-}> = [
-  { id: 'FONDO_INICIAL', label: 'Fondo' },
-  { id: 'INGRESO', label: 'Ingreso' },
-  { id: 'EGRESO', label: 'Gasto/Pago' },
-  { id: 'RETIRO_DUENO', label: 'Retiro del dueño' },
-];
-
-function etiquetaTipoMovimientoCaja(m: MovimientoCaja): string {
-  switch (m.tipo) {
-    case 'FONDO_INICIAL':
-      return 'Fondo';
-    case 'INGRESO':
-      return 'Ingreso';
-    case 'EGRESO':
-      return 'Gasto/Pago';
-    case 'RETIRO_DUENO':
-      return 'Retiro del dueño';
-    case 'CIERRE':
-      return 'Cierre';
-    case 'APERTURA':
-      return 'Apertura';
-    case 'ADICION':
-      return 'Adición';
-    case 'EXTRACCION':
-      return m.tipo_extraccion === 'RETIRO_DUENO' ? 'Retiro del dueño' : 'Gasto/Pago';
-  }
-}
-
-function esSalidaCaja(m: MovimientoCaja): boolean {
-  return m.tipo === 'EGRESO' || m.tipo === 'RETIRO_DUENO' || m.tipo === 'EXTRACCION';
 }
 
 function descargarArchivo(nombre: string, contenido: string, tipoMime: string) {
@@ -154,8 +111,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   historialTasas,
   historialCambios,
   usuarios,
-  ventas,
-  movimientosCaja,
   productos,
   ventaItems,
   usuario,
@@ -180,31 +135,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
   const [tasaMlc, setTasaMlc] = useState(
     formatearCentavos(configuracion.tasas_actuales.MLC, false).replace(/,/g, '')
   );
-
-  // Movimientos de caja y cierre por moneda
-  const [tipoMovCaja, setTipoMovCaja] = useState<
-    Extract<TipoMovimientoCaja, 'FONDO_INICIAL' | 'INGRESO' | 'EGRESO' | 'RETIRO_DUENO'>
-  >('FONDO_INICIAL');
-  const [monedaMovCaja, setMonedaMovCaja] = useState<Moneda>('CUP');
-  const [importeMovCaja, setImporteMovCaja] = useState('');
-  const [motivoMovCaja, setMotivoMovCaja] = useState('');
-  const [contadosTexto, setContadosTexto] = useState<Record<Moneda, string>>({
-    CUP: '',
-    USD: '',
-    EUR: '',
-    MLC: '',
-  });
-  const [confirmCierre, setConfirmCierre] = useState<{
-    moneda: Moneda;
-    esperado: number;
-    contado: number;
-    diferencia: number;
-  } | null>(null);
-  const [anulacionPrompt, setAnulacionPrompt] = useState<{
-    movimiento: MovimientoCaja;
-    motivo: string;
-    error: string | null;
-  } | null>(null);
 
   // Borrar productos de ejemplo (doble confirmación)
   const [pasoBorrarEjemplo, setPasoBorrarEjemplo] = useState<null | 1 | 2>(null);
@@ -302,14 +232,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
       tasasFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, [enfocarManualNonce]);
-
-  const saldosPorMoneda = useMemo(
-    () =>
-      MONEDAS.map((moneda) => calcularSaldoCaja(moneda, ventas, movimientosCaja)).filter(
-        (s) => s.hayActividad
-      ),
-    [ventas, movimientosCaja]
-  );
 
   const productosEjemploBorrables = useMemo(
     () => filtrarProductosDeEjemploBorrables(productos, ventaItems),
@@ -541,111 +463,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     }
   };
 
-  const enviarMovimientoCaja = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setProcesando(true);
-    setMensaje(null);
-    try {
-      const importeCentavos = parsearTextoACentavos(importeMovCaja);
-      await registrarMovimientoCaja({
-        tipo: tipoMovCaja,
-        moneda: monedaMovCaja,
-        formaPago: 'EFECTIVO',
-        importeCentavos,
-        motivo: motivoMovCaja,
-        usuario,
-      });
-      setImporteMovCaja('');
-      setMotivoMovCaja('');
-      await onRefrescar();
-      mostrarOk('Movimiento de caja registrado.');
-    } catch (err) {
-      mostrarErr(err);
-    } finally {
-      setProcesando(false);
-    }
-  };
-
-  const prepararCierreMoneda = (moneda: Moneda, esperado: number) => {
-    setMensaje(null);
-    const raw = contadosTexto[moneda].trim();
-    if (!raw) {
-      mostrarErr(new Error(`Escribe el total contado en ${moneda} (puede ser 0).`));
-      return;
-    }
-    const contado = parsearTextoACentavos(raw);
-    if (contado < 0) {
-      mostrarErr(new Error('El total contado no puede ser negativo.'));
-      return;
-    }
-    setConfirmCierre({
-      moneda,
-      esperado,
-      contado,
-      diferencia: contado - esperado,
-    });
-  };
-
-  const ejecutarCierreMoneda = async () => {
-    if (!confirmCierre) return;
-    setProcesando(true);
-    setMensaje(null);
-    try {
-      const res = await registrarCierreCaja({
-        moneda: confirmCierre.moneda,
-        contadoCentavos: confirmCierre.contado,
-        usuario,
-      });
-      setContadosTexto((prev) => ({ ...prev, [confirmCierre.moneda]: '' }));
-      const monedaCerrada = confirmCierre.moneda;
-      setConfirmCierre(null);
-      await onRefrescar();
-      const difTxt =
-        res.diferencia === 0
-          ? 'Cuadra exacto'
-          : res.diferencia < 0
-            ? `FALTANTE ${formatearMoneda(Math.abs(res.diferencia), monedaCerrada)}`
-            : `SOBRANTE ${formatearMoneda(res.diferencia, monedaCerrada)}`;
-      mostrarOk(`Cierre ${monedaCerrada} guardado (${difTxt}).`);
-    } catch (err) {
-      mostrarErr(err);
-    } finally {
-      setProcesando(false);
-    }
-  };
-
-  const confirmarAnulacionMovimiento = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!anulacionPrompt) return;
-    const motivoLimpio = anulacionPrompt.motivo.trim();
-    if (!motivoLimpio) {
-      setAnulacionPrompt({
-        ...anulacionPrompt,
-        error: 'El motivo es obligatorio para anular.',
-      });
-      return;
-    }
-    setProcesando(true);
-    setMensaje(null);
-    try {
-      await anularMovimientoCaja({
-        movimientoId: anulacionPrompt.movimiento.id,
-        motivo: motivoLimpio,
-        usuario,
-      });
-      setAnulacionPrompt(null);
-      await onRefrescar();
-      mostrarOk('Movimiento de caja anulado.');
-    } catch (err) {
-      setAnulacionPrompt({
-        ...anulacionPrompt,
-        error: err instanceof Error ? err.message : 'No se pudo anular el movimiento.',
-      });
-    } finally {
-      setProcesando(false);
-    }
-  };
-
   const confirmarBorrarEjemplo = async () => {
     setProcesando(true);
     setMensaje(null);
@@ -865,251 +682,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           <span>{mensaje.texto}</span>
         </div>
       )}
-
-      {/* Movimientos de caja y cierre por moneda */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
-        <div className="flex items-start gap-2">
-          <Wallet className="h-5 w-5 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Movimientos de caja
-            </h2>
-            <p className="text-xs font-medium text-amber-700 dark:text-amber-400 mt-0.5">
-              Se supone que todas las ventas se cobraron en efectivo
-            </p>
-          </div>
-        </div>
-
-        {/* Saldos y cierre por moneda con actividad */}
-        {saldosPorMoneda.length > 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {saldosPorMoneda.map((s) => (
-              <div
-                key={s.moneda}
-                className="min-w-0 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 space-y-3"
-              >
-                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Saldo esperado · {s.moneda}
-                  </span>
-                  <span className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums break-words max-w-full">
-                    {formatearMoneda(s.esperado, s.moneda)}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs border-t border-slate-200 dark:border-slate-800 pt-2">
-                  <div className="flex justify-between gap-1 min-w-0">
-                    <span className="text-slate-500 truncate">Base</span>
-                    <span className="font-semibold tabular-nums shrink-0 text-slate-800 dark:text-slate-200">
-                      {formatearCentavos(s.base)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-1 min-w-0">
-                    <span className="text-slate-500 truncate">Fondo/Ingresos</span>
-                    <span className="font-semibold tabular-nums shrink-0 text-emerald-700 dark:text-emerald-400">
-                      {s.fondoEIngresos >= 0 ? '+' : ''}
-                      {formatearCentavos(s.fondoEIngresos)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-1 min-w-0">
-                    <span className="text-slate-500 truncate">Ventas</span>
-                    <span className="font-semibold tabular-nums shrink-0 text-emerald-700 dark:text-emerald-400">
-                      {s.ventas >= 0 ? '+' : ''}
-                      {formatearCentavos(s.ventas)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-1 min-w-0">
-                    <span className="text-slate-500 truncate">Gastos</span>
-                    <span className="font-semibold tabular-nums shrink-0 text-red-600 dark:text-red-400">
-                      -{formatearCentavos(s.egresos)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-1 min-w-0 col-span-2">
-                    <span className="text-slate-500 truncate">Retiros del dueño</span>
-                    <span className="font-semibold tabular-nums shrink-0 text-amber-700 dark:text-amber-400">
-                      -{formatearCentavos(s.retirosDueno)}
-                    </span>
-                  </div>
-                </div>
-
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
-                  Último cierre:{' '}
-                  {s.ultimoCierre
-                    ? new Date(s.ultimoCierre).toLocaleString('es-ES')
-                    : 'Sin cierres anteriores'}
-                </p>
-
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={contadosTexto[s.moneda]}
-                    onChange={(e) =>
-                      setContadosTexto((prev) => ({ ...prev, [s.moneda]: e.target.value }))
-                    }
-                    placeholder={`Total contado (${s.moneda})`}
-                    aria-label={`Total contado en ${s.moneda}`}
-                    className="w-full sm:w-auto flex-1 min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="button"
-                    disabled={procesando}
-                    onClick={() => prepararCierreMoneda(s.moneda, s.esperado)}
-                    className="w-full sm:w-auto min-h-[44px] px-3.5 rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white shrink-0 whitespace-nowrap"
-                  >
-                    Cerrar y contar
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Aún no hay movimientos ni ventas registradas en caja.
-          </p>
-        )}
-
-        {/* Formulario de movimiento */}
-        <form
-          onSubmit={(e) => void enviarMovimientoCaja(e)}
-          className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3"
-        >
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {TIPOS_MOVIMIENTO_AJUSTES.map((t) => {
-              const activo = tipoMovCaja === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTipoMovCaja(t.id)}
-                  className={`min-w-0 min-h-[44px] rounded-xl border px-2 text-xs font-bold text-center leading-tight transition ${
-                    activo
-                      ? 'border-emerald-600 bg-emerald-600 text-white'
-                      : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            El retiro del dueño NO es un gasto del negocio.
-          </p>
-
-          <div className="grid grid-cols-3 gap-2">
-            <select
-              value={monedaMovCaja}
-              onChange={(e) => setMonedaMovCaja(e.target.value as Moneda)}
-              aria-label="Moneda del movimiento"
-              className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold text-slate-900 dark:text-white"
-            >
-              {MONEDAS.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              inputMode="decimal"
-              required
-              value={importeMovCaja}
-              onChange={(e) => setImporteMovCaja(e.target.value)}
-              placeholder="Importe"
-              aria-label="Importe del movimiento"
-              className="col-span-2 w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
-            />
-          </div>
-
-          <div className="flex gap-2">
-            <input
-              type="text"
-              required
-              value={motivoMovCaja}
-              onChange={(e) => setMotivoMovCaja(e.target.value)}
-              placeholder="Motivo (obligatorio)"
-              aria-label="Motivo del movimiento"
-              className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
-            />
-            <button
-              type="submit"
-              disabled={procesando}
-              className="min-h-[44px] px-4 rounded-xl bg-emerald-600 text-xs font-bold text-white shrink-0 whitespace-nowrap"
-            >
-              Registrar
-            </button>
-          </div>
-        </form>
-
-        {/* Historial reciente de movimientos */}
-        {movimientosCaja.length > 0 && (
-          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-            <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              Últimos movimientos de caja
-            </p>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-72 overflow-y-auto">
-              {movimientosCaja.slice(0, 20).map((m) => {
-                const anulado = m.estado === 'ANULADO';
-                const esCierre = m.tipo === 'CIERRE';
-                const salida = esSalidaCaja(m);
-                return (
-                  <div
-                    key={m.id}
-                    className={`py-2 flex items-start justify-between gap-2 ${
-                      anulado ? 'opacity-60' : ''
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-slate-900 dark:text-white">
-                        <span>{etiquetaTipoMovimientoCaja(m)}</span>
-                        <span className="mx-1 text-slate-400">·</span>
-                        <span
-                          className={`tabular-nums ${
-                            esCierre
-                              ? 'text-slate-900 dark:text-white'
-                              : salida
-                                ? 'text-red-600 dark:text-red-400'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                          }`}
-                        >
-                          {esCierre ? '' : salida ? '-' : '+'}
-                          {formatearMoneda(m.importe_centavos, m.moneda)}
-                        </span>
-                        {anulado && (
-                          <span className="ml-1.5 text-[11px] font-bold text-red-600 dark:text-red-400">
-                            (ANULADO)
-                          </span>
-                        )}
-                      </p>
-                      <p className="text-xs text-slate-600 dark:text-slate-300 break-words">
-                        {m.motivo}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                        {m.fecha} {m.hora} · {m.usuario_nombre}
-                        {anulado && m.anulacion ? ` · Anulado: ${m.anulacion.motivo}` : ''}
-                      </p>
-                    </div>
-                    {!anulado && !esCierre && (
-                      <button
-                        type="button"
-                        disabled={procesando}
-                        onClick={() =>
-                          setAnulacionPrompt({ movimiento: m, motivo: '', error: null })
-                        }
-                        className="min-h-[36px] px-2.5 rounded-lg border border-red-200 dark:border-red-900 text-xs font-bold text-red-600 dark:text-red-400 shrink-0"
-                      >
-                        Anular
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </section>
 
       {/* Respaldo y CSV */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
@@ -1959,140 +1531,6 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
               : 'No quedan productos de ejemplo por borrar'}
           </button>
         </section>
-      )}
-
-      {/* Modal de confirmación de cierre de caja */}
-      {confirmCierre && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-xl">
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              Confirmar cierre · {confirmCierre.moneda}
-            </h3>
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5 text-sm">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Esperado:</span>
-                <span className="font-bold tabular-nums text-slate-900 dark:text-white">
-                  {formatearMoneda(confirmCierre.esperado, confirmCierre.moneda)}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Contado:</span>
-                <span className="font-bold tabular-nums text-slate-900 dark:text-white">
-                  {formatearMoneda(confirmCierre.contado, confirmCierre.moneda)}
-                </span>
-              </div>
-              <div className="flex justify-between border-t border-slate-200 dark:border-slate-800 pt-1.5">
-                <span className="font-bold text-slate-700 dark:text-slate-200">
-                  {confirmCierre.diferencia === 0
-                    ? 'Cuadra:'
-                    : confirmCierre.diferencia < 0
-                      ? 'FALTANTE:'
-                      : 'SOBRANTE:'}
-                </span>
-                <span
-                  className={`font-extrabold tabular-nums ${
-                    confirmCierre.diferencia === 0
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : confirmCierre.diferencia < 0
-                        ? 'text-red-600 dark:text-red-400'
-                        : 'text-amber-700 dark:text-amber-400'
-                  }`}
-                >
-                  {formatearMoneda(Math.abs(confirmCierre.diferencia), confirmCierre.moneda)}
-                </span>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={procesando}
-                onClick={() => setConfirmCierre(null)}
-                className="min-h-[46px] rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={procesando}
-                onClick={() => void ejecutarCierreMoneda()}
-                className="min-h-[46px] rounded-xl bg-emerald-600 text-xs font-bold text-white"
-              >
-                Confirmar cierre
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal de motivo para anular movimiento de caja */}
-      {anulacionPrompt && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <form
-            onSubmit={(e) => void confirmarAnulacionMovimiento(e)}
-            className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3 shadow-xl"
-          >
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              Anular movimiento de caja
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-slate-300">
-              {etiquetaTipoMovimientoCaja(anulacionPrompt.movimiento)} ·{' '}
-              {formatearMoneda(
-                anulacionPrompt.movimiento.importe_centavos,
-                anulacionPrompt.movimiento.moneda
-              )}{' '}
-              ({anulacionPrompt.movimiento.motivo})
-            </p>
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                Motivo de la anulación
-              </label>
-              <input
-                type="text"
-                autoFocus
-                value={anulacionPrompt.motivo}
-                onChange={(e) =>
-                  setAnulacionPrompt({
-                    ...anulacionPrompt,
-                    motivo: e.target.value,
-                    error: null,
-                  })
-                }
-                placeholder="Escribe por qué se anula"
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
-              />
-              {anulacionPrompt.error && (
-                <p className="mt-1 text-xs font-semibold text-red-600 dark:text-red-400">
-                  {anulacionPrompt.error}
-                </p>
-              )}
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={procesando}
-                onClick={() => setAnulacionPrompt(null)}
-                className="min-h-[46px] rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={procesando}
-                className="min-h-[46px] rounded-xl bg-red-600 text-xs font-bold text-white"
-              >
-                Anular movimiento
-              </button>
-            </div>
-          </form>
-        </div>
       )}
 
       {/* Modal de doble confirmación para borrar productos de ejemplo */}

@@ -1,6 +1,6 @@
 import { abrirDB, registrarHandlerCambioSync } from '../db/indexedDb';
 import { calcularLotesPorProducto } from './calculos';
-import { sha256Hex } from './crypto';
+import { generarId, sha256Hex } from './crypto';
 import { obtenerFechaHoraLocal } from './dinero';
 import { apiFetch, leerSesionServidor, notificarSesionExpirada } from './servidor';
 import type {
@@ -8,12 +8,18 @@ import type {
   DatosAnulacion,
   FormaPago,
   Moneda,
+  MontosPorMoneda,
   MovimientoInventario,
+  MovimientoTurnoCaja,
   PagoVenta,
   Producto,
+  RolUsuario,
   TasasDetallePorMoneda,
   TasasSnapshot,
   TipoMovimientoInventario,
+  TipoMovimientoTurnoCaja,
+  TurnoActualLocal,
+  UltimoCierreTurno,
   UnidadMedida,
   UsuarioSesion,
   Venta,
@@ -43,9 +49,18 @@ const AJUSTE_CORTE_EN = 'corte_en';
 const AJUSTE_INVENTARIO_INICIAL_SUBIDO = 'inventario_inicial_subido';
 const AJUSTE_MOV_SEQ = 'mov_seq';
 const AJUSTE_ANUL_SEQ = 'anul_seq';
+const AJUSTE_TURNO_ACTUAL_PREFIJO = 'turno_actual:';
+const AJUSTE_ULTIMO_CIERRE_PREFIJO = 'ultimo_cierre:';
 
 export type TipoDocSync = 'config' | 'producto';
-export type TipoColaEnvio = 'venta' | 'anular' | 'mov' | 'anular_mov';
+export type TipoColaEnvio =
+  | 'venta'
+  | 'anular'
+  | 'mov'
+  | 'anular_mov'
+  | 'abrir_turno'
+  | 'mov_caja'
+  | 'cerrar_turno';
 export type EstadoColaEnvio = 'pendiente' | 'rechazada';
 
 export interface RegistroVersionSync {
@@ -69,6 +84,9 @@ export interface RegistroColaEnvio {
   tipo: TipoColaEnvio;
   venta_id: string;
   mov_id?: string;
+  turno_id?: string;
+  usuario_id?: string;
+  payload_caja?: Record<string, unknown>;
   creado_en: string;
   estado: EstadoColaEnvio;
   error: string | null;
@@ -90,7 +108,7 @@ export interface RegistroAlertasServidor {
 
 interface RegistroAjusteSync {
   clave: string;
-  valor: string | number | boolean;
+  valor: unknown;
 }
 
 export interface EstadoSync {
@@ -98,6 +116,8 @@ export interface EstadoSync {
   pendientes: number;
   ventasPendientes: number;
   movimientosPendientes: number;
+  cajaPendientes: number;
+  cierreCajaPendiente: boolean;
   enviosRechazados: number;
   ultimaBajadaEn: string | null;
   tieneCorte: boolean;
@@ -552,12 +572,29 @@ async function quitarRegistroColaEnvio(clave: string): Promise<void> {
   await txDone(tx);
 }
 
-const ORDEN_TIPO_COLA: Record<TipoColaEnvio, number> = {
-  venta: 0,
+const GRUPO_COLA: Record<TipoColaEnvio, number> = {
+  abrir_turno: 0,
+  venta: 1,
   mov: 1,
-  anular: 2,
-  anular_mov: 3,
+  mov_caja: 1,
+  anular: 1,
+  anular_mov: 1,
+  cerrar_turno: 2,
 };
+
+const ORDEN_TIPO_COLA: Record<TipoColaEnvio, number> = {
+  abrir_turno: 0,
+  venta: 1,
+  mov: 2,
+  mov_caja: 3,
+  anular: 4,
+  anular_mov: 5,
+  cerrar_turno: 6,
+};
+
+function esTipoCajaCola(tipo: TipoColaEnvio): boolean {
+  return tipo === 'abrir_turno' || tipo === 'mov_caja' || tipo === 'cerrar_turno';
+}
 
 async function listarColaEnvio(): Promise<RegistroColaEnvio[]> {
   const db = await abrirSyncDB();
@@ -566,6 +603,8 @@ async function listarColaEnvio(): Promise<RegistroColaEnvio[]> {
     tx.objectStore(STORE_COLA_ENVIO).getAll()
   );
   return lista.sort((a, b) => {
+    const grp = GRUPO_COLA[a.tipo] - GRUPO_COLA[b.tipo];
+    if (grp !== 0) return grp;
     const cmp = a.creado_en.localeCompare(b.creado_en);
     if (cmp !== 0) return cmp;
     const ord = ORDEN_TIPO_COLA[a.tipo] - ORDEN_TIPO_COLA[b.tipo];
@@ -577,6 +616,8 @@ async function listarColaEnvio(): Promise<RegistroColaEnvio[]> {
 async function contarColaEnvioPorEstado(): Promise<{
   ventasPendientes: number;
   movimientosPendientes: number;
+  cajaPendientes: number;
+  cierreCajaPendiente: boolean;
   rechazadas: number;
 }> {
   const db = await abrirSyncDB();
@@ -586,17 +627,30 @@ async function contarColaEnvioPorEstado(): Promise<{
   );
   let ventasPendientes = 0;
   let movimientosPendientes = 0;
+  let cajaPendientes = 0;
+  let cierreCajaPendiente = false;
   let rechazadas = 0;
   for (const r of lista) {
     if (r.estado === 'rechazada') {
       rechazadas++;
     } else if (r.tipo === 'mov' || r.tipo === 'anular_mov') {
       movimientosPendientes++;
+    } else if (esTipoCajaCola(r.tipo)) {
+      cajaPendientes++;
+      if (r.tipo === 'cerrar_turno') {
+        cierreCajaPendiente = true;
+      }
     } else {
       ventasPendientes++;
     }
   }
-  return { ventasPendientes, movimientosPendientes, rechazadas };
+  return {
+    ventasPendientes,
+    movimientosPendientes,
+    cajaPendientes,
+    cierreCajaPendiente,
+    rechazadas,
+  };
 }
 
 function etiquetaTipoMovimientoSync(tipo: MovimientoInventario['tipo']): string {
@@ -616,6 +670,23 @@ function etiquetaTipoMovimientoSync(tipo: MovimientoInventario['tipo']): string 
   }
 }
 
+export function etiquetaTipoMovimientoCajaTurno(tipo: TipoMovimientoTurnoCaja): string {
+  switch (tipo) {
+    case 'GASTO_NEGOCIO':
+      return 'Gasto del negocio';
+    case 'PAGO_PROVEEDOR':
+      return 'Pago a proveedor';
+    case 'ENTRADA_EFECTIVO':
+      return 'Entrada de efectivo';
+    case 'IMPUESTO':
+      return 'Impuesto';
+    case 'SALARIO':
+      return 'Salario';
+    case 'RETIRO_DUENO':
+      return 'Retiro del dueño';
+  }
+}
+
 export async function listarEnviosRechazados(): Promise<EnvioRechazadoInfo[]> {
   try {
     const cola = await listarColaEnvio();
@@ -632,6 +703,30 @@ export async function listarEnviosRechazados(): Promise<EnvioRechazadoInfo[]> {
 
     const detalles = await Promise.all(
       rechazados.map(async (r) => {
+        if (r.tipo === 'abrir_turno') {
+          return {
+            entidadId: r.turno_id ?? r.venta_id,
+            titulo: 'Caja · Abrir caja',
+          };
+        }
+        if (r.tipo === 'mov_caja') {
+          const payload = r.payload_caja ?? {};
+          const tipoMov =
+            typeof payload.tipo === 'string'
+              ? etiquetaTipoMovimientoCajaTurno(payload.tipo as TipoMovimientoTurnoCaja)
+              : 'Movimiento de caja';
+          const moneda = typeof payload.moneda === 'string' ? payload.moneda : '';
+          return {
+            entidadId: r.mov_id ?? r.venta_id,
+            titulo: moneda ? `Caja · ${tipoMov} (${moneda})` : `Caja · ${tipoMov}`,
+          };
+        }
+        if (r.tipo === 'cerrar_turno') {
+          return {
+            entidadId: r.turno_id ?? r.venta_id,
+            titulo: 'Caja · Cerrar caja',
+          };
+        }
         if (r.tipo === 'venta' || r.tipo === 'anular') {
           const v = await reqToPromise<Venta | undefined>(ventasStore.get(r.venta_id));
           const base = v ? `Venta #${v.folio}` : r.venta_id;
@@ -671,6 +766,8 @@ export async function obtenerEstadoSync(): Promise<EstadoSync> {
     contarColaEnvioPorEstado().catch(() => ({
       ventasPendientes: 0,
       movimientosPendientes: 0,
+      cajaPendientes: 0,
+      cierreCajaPendiente: false,
       rechazadas: 0,
     })),
     leerCorteEn().catch(() => null),
@@ -680,6 +777,8 @@ export async function obtenerEstadoSync(): Promise<EstadoSync> {
     pendientes,
     ventasPendientes: colaConteo.ventasPendientes,
     movimientosPendientes: colaConteo.movimientosPendientes,
+    cajaPendientes: colaConteo.cajaPendientes,
+    cierreCajaPendiente: colaConteo.cierreCajaPendiente,
     enviosRechazados: colaConteo.rechazadas,
     ultimaBajadaEn: leerUltimaBajadaEn(),
     tieneCorte: Boolean(corteEn),
@@ -1735,7 +1834,678 @@ async function enviarAnulacionMovCola(
   }
 }
 
-async function procesarColaEnvio(): Promise<{
+function normalizarMontosPorMonedaSync(raw: unknown): MontosPorMoneda {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  return {
+    CUP: enteroSync(obj?.CUP, 0),
+    USD: enteroSync(obj?.USD, 0),
+    EUR: enteroSync(obj?.EUR, 0),
+    MLC: enteroSync(obj?.MLC, 0),
+  };
+}
+
+function normalizarMontosPorMonedaSiPresente(raw: unknown): MontosPorMoneda | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.CUP !== 'number' &&
+    typeof obj.USD !== 'number' &&
+    typeof obj.EUR !== 'number' &&
+    typeof obj.MLC !== 'number'
+  ) {
+    return null;
+  }
+  return normalizarMontosPorMonedaSync(obj);
+}
+
+function normalizarTipoMovimientoTurnoSync(raw: unknown): TipoMovimientoTurnoCaja {
+  switch (raw) {
+    case 'GASTO_NEGOCIO':
+    case 'PAGO_PROVEEDOR':
+    case 'ENTRADA_EFECTIVO':
+    case 'IMPUESTO':
+    case 'SALARIO':
+    case 'RETIRO_DUENO':
+      return raw;
+    default:
+      return 'GASTO_NEGOCIO';
+  }
+}
+
+function normalizarMovimientosTurnoSync(rawLista: unknown): MovimientoTurnoCaja[] {
+  if (!Array.isArray(rawLista)) return [];
+  const res: MovimientoTurnoCaja[] = [];
+  for (const item of rawLista) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.id !== 'string' || !obj.id) continue;
+    const creadoEn =
+      typeof obj.creado_en === 'string' && Number.isFinite(Date.parse(obj.creado_en))
+        ? obj.creado_en
+        : new Date().toISOString();
+    res.push({
+      id: obj.id,
+      tipo: normalizarTipoMovimientoTurnoSync(obj.tipo),
+      moneda: normalizarMonedaSync(obj.moneda),
+      importe_centavos: Math.max(0, enteroSync(obj.importe_centavos, 0)),
+      nota: typeof obj.nota === 'string' ? obj.nota : '',
+      creado_en: creadoEn,
+      usuario_id: typeof obj.usuario_id === 'string' ? obj.usuario_id : undefined,
+      usuario_nombre: typeof obj.usuario_nombre === 'string' ? obj.usuario_nombre : undefined,
+      pendiente_envio: false,
+    });
+  }
+  return res;
+}
+
+function normalizarTurnoServidor(
+  raw: unknown,
+  usuarioId: string
+): TurnoActualLocal | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== 'string' || !obj.id) return null;
+
+  const abiertoEn =
+    typeof obj.abierto_en === 'string' && Number.isFinite(Date.parse(obj.abierto_en))
+      ? obj.abierto_en
+      : new Date().toISOString();
+  const numero =
+    typeof obj.numero === 'number' && Number.isFinite(obj.numero)
+      ? Math.trunc(obj.numero)
+      : null;
+
+  return {
+    id: obj.id,
+    numero,
+    usuario_id:
+      typeof obj.usuario_id === 'string' && obj.usuario_id ? obj.usuario_id : usuarioId,
+    abierto_en: abiertoEn,
+    fondo: normalizarMontosPorMonedaSync(obj.fondo),
+    estado: 'ABIERTO',
+    movimientos: normalizarMovimientosTurnoSync(obj.movimientos),
+    pendiente_envio: false,
+  };
+}
+
+export async function leerTurnoActualLocal(
+  usuarioId?: string | null
+): Promise<TurnoActualLocal | null> {
+  if (!usuarioId) return null;
+  try {
+    const db = await abrirSyncDB();
+    const tx = db.transaction([STORE_AJUSTES], 'readonly');
+    const reg = await reqToPromise<RegistroAjusteSync | undefined>(
+      tx.objectStore(STORE_AJUSTES).get(`${AJUSTE_TURNO_ACTUAL_PREFIJO}${usuarioId}`)
+    );
+    if (!reg || !reg.valor || typeof reg.valor !== 'object') return null;
+    const obj = reg.valor as Partial<TurnoActualLocal>;
+    if (typeof obj.id !== 'string' || !obj.id) return null;
+    return {
+      id: obj.id,
+      numero:
+        typeof obj.numero === 'number' && Number.isFinite(obj.numero)
+          ? Math.trunc(obj.numero)
+          : null,
+      usuario_id: typeof obj.usuario_id === 'string' && obj.usuario_id ? obj.usuario_id : usuarioId,
+      abierto_en:
+        typeof obj.abierto_en === 'string' && Number.isFinite(Date.parse(obj.abierto_en))
+          ? obj.abierto_en
+          : new Date().toISOString(),
+      fondo: normalizarMontosPorMonedaSync(obj.fondo),
+      estado: obj.estado === 'CERRANDO' ? 'CERRANDO' : 'ABIERTO',
+      movimientos: Array.isArray(obj.movimientos)
+        ? (obj.movimientos as MovimientoTurnoCaja[])
+        : [],
+      pendiente_envio: Boolean(obj.pendiente_envio),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function guardarTurnoActualLocal(
+  usuarioId: string,
+  turno: TurnoActualLocal | null
+): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readwrite');
+  const store = tx.objectStore(STORE_AJUSTES);
+  const clave = `${AJUSTE_TURNO_ACTUAL_PREFIJO}${usuarioId}`;
+  if (!turno) {
+    store.delete(clave);
+  } else {
+    store.put({ clave, valor: turno } satisfies RegistroAjusteSync);
+  }
+  await txDone(tx);
+}
+
+export async function leerUltimoCierreTurno(
+  usuarioId?: string | null,
+  rol?: RolUsuario | null
+): Promise<UltimoCierreTurno | null> {
+  if (!usuarioId || (rol !== 'DUENO' && rol !== 'ADMIN')) return null;
+  try {
+    const db = await abrirSyncDB();
+    const tx = db.transaction([STORE_AJUSTES], 'readonly');
+    const reg = await reqToPromise<RegistroAjusteSync | undefined>(
+      tx.objectStore(STORE_AJUSTES).get(`${AJUSTE_ULTIMO_CIERRE_PREFIJO}${usuarioId}`)
+    );
+    if (!reg || !reg.valor || typeof reg.valor !== 'object') return null;
+    const obj = reg.valor as Partial<UltimoCierreTurno>;
+    if (typeof obj.turno_id !== 'string' || !obj.turno_id) return null;
+    return {
+      turno_id: obj.turno_id,
+      turno_numero:
+        typeof obj.turno_numero === 'number' && Number.isFinite(obj.turno_numero)
+          ? Math.trunc(obj.turno_numero)
+          : null,
+      usuario_id: typeof obj.usuario_id === 'string' ? obj.usuario_id : usuarioId,
+      cerrado_en:
+        typeof obj.cerrado_en === 'string' && Number.isFinite(Date.parse(obj.cerrado_en))
+          ? obj.cerrado_en
+          : new Date().toISOString(),
+      nota: typeof obj.nota === 'string' ? obj.nota : '',
+      esperado: normalizarMontosPorMonedaSync(obj.esperado),
+      contado: normalizarMontosPorMonedaSync(obj.contado),
+      diferencia: normalizarMontosPorMonedaSync(obj.diferencia),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function guardarUltimoCierreTurno(
+  usuarioId: string,
+  cierre: UltimoCierreTurno
+): Promise<void> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readwrite');
+  tx.objectStore(STORE_AJUSTES).put({
+    clave: `${AJUSTE_ULTIMO_CIERRE_PREFIJO}${usuarioId}`,
+    valor: cierre,
+  } satisfies RegistroAjusteSync);
+  await txDone(tx);
+}
+
+export function tiposMovimientoPermitidosParaRol(
+  rol: RolUsuario
+): Array<{ id: TipoMovimientoTurnoCaja; label: string; signo: 1 | -1 }> {
+  const base: Array<{ id: TipoMovimientoTurnoCaja; label: string; signo: 1 | -1 }> = [
+    { id: 'GASTO_NEGOCIO', label: 'Gasto del negocio', signo: -1 },
+    { id: 'PAGO_PROVEEDOR', label: 'Pago a proveedor', signo: -1 },
+  ];
+  if (rol === 'ADMIN') {
+    return [
+      ...base,
+      { id: 'ENTRADA_EFECTIVO', label: 'Entrada de efectivo', signo: 1 },
+      { id: 'IMPUESTO', label: 'Impuesto', signo: -1 },
+    ];
+  }
+  if (rol === 'DUENO') {
+    return [
+      ...base,
+      { id: 'ENTRADA_EFECTIVO', label: 'Entrada de efectivo', signo: 1 },
+      { id: 'IMPUESTO', label: 'Impuesto', signo: -1 },
+      { id: 'SALARIO', label: 'Salario', signo: -1 },
+      { id: 'RETIRO_DUENO', label: 'Retiro del dueño', signo: -1 },
+    ];
+  }
+  return base;
+}
+
+async function remapeoTurnoIdEnCola(
+  oldTurnoId: string,
+  newTurnoId: string,
+  usuarioId: string
+): Promise<void> {
+  if (!oldTurnoId || !newTurnoId || oldTurnoId === newTurnoId) return;
+  const cola = await listarColaEnvio();
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_COLA_ENVIO], 'readwrite');
+  const store = tx.objectStore(STORE_COLA_ENVIO);
+
+  for (const reg of cola) {
+    if (reg.usuario_id && reg.usuario_id !== usuarioId) continue;
+    if (reg.tipo === 'mov_caja' && reg.turno_id === oldTurnoId) {
+      store.put({
+        ...reg,
+        turno_id: newTurnoId,
+      } satisfies RegistroColaEnvio);
+    } else if (reg.tipo === 'cerrar_turno' && reg.turno_id === oldTurnoId) {
+      store.delete(reg.clave);
+      store.put({
+        ...reg,
+        clave: claveCola('cerrar_turno', newTurnoId),
+        venta_id: newTurnoId,
+        turno_id: newTurnoId,
+      } satisfies RegistroColaEnvio);
+    }
+  }
+  await txDone(tx);
+}
+
+async function consultarTurnoActualServidor(): Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  rawTurno: unknown;
+}> {
+  try {
+    const resp = await apiFetch('/turnos/actual', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (resp.status === 401) {
+      notificarSesionExpirada('Tu sesión expiró. Vuelve a entrar.');
+      return { ok: false, noAutorizado: true, rawTurno: null };
+    }
+    if (!resp.ok) {
+      return { ok: false, noAutorizado: false, rawTurno: null };
+    }
+    const body = (await resp.json().catch(() => null)) as { turno?: unknown } | null;
+    if (!body || typeof body !== 'object') {
+      return { ok: false, noAutorizado: false, rawTurno: null };
+    }
+    return {
+      ok: true,
+      noAutorizado: false,
+      rawTurno: body.turno ?? null,
+    };
+  } catch {
+    return { ok: false, noAutorizado: false, rawTurno: null };
+  }
+}
+
+async function enviarAbrirTurnoCola(
+  reg: RegistroColaEnvio,
+  usuario: UsuarioSesion | null
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const usuarioId = reg.usuario_id ?? usuario?.id ?? '';
+  const payloadObj = reg.payload_caja ?? {};
+  const turnoId =
+    typeof payloadObj.id === 'string' && payloadObj.id
+      ? payloadObj.id
+      : reg.turno_id ?? reg.venta_id;
+  const fondo = normalizarMontosPorMonedaSync(payloadObj.fondo);
+
+  try {
+    const resp = await apiFetch('/turnos/abrir', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: turnoId,
+        fondo,
+      }),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para sincronizar la caja.');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 409) {
+      const body409 = (await resp.json().catch(() => null)) as {
+        turno_id?: unknown;
+        detalles?: { turno_id?: unknown };
+        turno?: unknown;
+      } | null;
+
+      const actualRes = await consultarTurnoActualServidor();
+      if (actualRes.noAutorizado) return 'NO_AUTORIZADO';
+
+      const adoptado = actualRes.ok
+        ? normalizarTurnoServidor(actualRes.rawTurno, usuarioId)
+        : null;
+
+      if (adoptado && usuarioId) {
+        const localPrev = await leerTurnoActualLocal(usuarioId);
+        const idsServidor = new Set(adoptado.movimientos.map((m) => m.id));
+        const movsPendientesLocal = (localPrev?.movimientos ?? []).filter(
+          (m) => m.pendiente_envio && !idsServidor.has(m.id)
+        );
+        const hayCerrarPendiente = Boolean(
+          await leerRegistroColaEnvio(claveCola('cerrar_turno', turnoId))
+        );
+
+        await remapeoTurnoIdEnCola(turnoId, adoptado.id, usuarioId);
+        await guardarTurnoActualLocal(usuarioId, {
+          ...adoptado,
+          estado: hayCerrarPendiente ? 'CERRANDO' : 'ABIERTO',
+          movimientos: [...adoptado.movimientos, ...movsPendientesLocal],
+          pendiente_envio: false,
+        });
+        await quitarRegistroColaEnvio(reg.clave);
+        return 'ENVIADA';
+      }
+
+      const fallbackTurnoId =
+        typeof body409?.turno_id === 'string' && body409.turno_id
+          ? body409.turno_id
+          : typeof body409?.detalles?.turno_id === 'string' && body409.detalles.turno_id
+            ? body409.detalles.turno_id
+            : null;
+
+      if (fallbackTurnoId && usuarioId) {
+        const localPrev = await leerTurnoActualLocal(usuarioId);
+        await remapeoTurnoIdEnCola(turnoId, fallbackTurnoId, usuarioId);
+        if (localPrev) {
+          await guardarTurnoActualLocal(usuarioId, {
+            ...localPrev,
+            id: fallbackTurnoId,
+            pendiente_envio: false,
+          });
+        }
+        await quitarRegistroColaEnvio(reg.clave);
+        return 'ENVIADA';
+      }
+
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    if (resp.status === 400 || resp.status === 403) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(body, 'No se pudo abrir la caja en el servidor.');
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+    const turnoObj =
+      body && body.turno && typeof body.turno === 'object'
+        ? (body.turno as Record<string, unknown>)
+        : body;
+
+    if (usuarioId) {
+      const localActual = await leerTurnoActualLocal(usuarioId);
+      if (localActual && localActual.id === turnoId) {
+        const numeroSrv =
+          turnoObj && typeof turnoObj.numero === 'number' && Number.isFinite(turnoObj.numero)
+            ? Math.trunc(turnoObj.numero)
+            : localActual.numero;
+        const abiertoSrv =
+          turnoObj &&
+          typeof turnoObj.abierto_en === 'string' &&
+          Number.isFinite(Date.parse(turnoObj.abierto_en))
+            ? turnoObj.abierto_en
+            : localActual.abierto_en;
+        await guardarTurnoActualLocal(usuarioId, {
+          ...localActual,
+          numero: numeroSrv,
+          abierto_en: abiertoSrv,
+          pendiente_envio: false,
+        });
+      }
+    }
+
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
+async function enviarMovimientoCajaCola(
+  reg: RegistroColaEnvio,
+  usuario: UsuarioSesion | null
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const usuarioId = reg.usuario_id ?? usuario?.id ?? '';
+  const payloadObj = reg.payload_caja ?? {};
+  const turnoId = reg.turno_id ?? '';
+  const movId = reg.mov_id ?? reg.venta_id;
+
+  if (!turnoId) {
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  const aperturaEnCola = await leerRegistroColaEnvio(claveCola('abrir_turno', turnoId));
+  if (aperturaEnCola) {
+    return 'SALTADA';
+  }
+
+  const bodyEnvio = {
+    id: movId,
+    tipo: payloadObj.tipo,
+    moneda: payloadObj.moneda,
+    importe_centavos: enteroSync(payloadObj.importe_centavos, 0),
+    nota: typeof payloadObj.nota === 'string' ? payloadObj.nota.trim().slice(0, 200) : '',
+  };
+
+  try {
+    const resp = await apiFetch(`/turnos/${encodeURIComponent(turnoId)}/movimientos`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(bodyEnvio),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para enviar los movimientos de caja.');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 400 || resp.status === 403 || resp.status === 404 || resp.status === 409) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(
+        body,
+        'No se pudo registrar el movimiento de caja en el servidor.'
+      );
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    if (usuarioId) {
+      const localActual = await leerTurnoActualLocal(usuarioId);
+      if (localActual && localActual.id === turnoId) {
+        await guardarTurnoActualLocal(usuarioId, {
+          ...localActual,
+          movimientos: localActual.movimientos.map((m) =>
+            m.id === movId ? { ...m, pendiente_envio: false } : m
+          ),
+        });
+      }
+    }
+
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
+function extraerResumenCierreServidor(
+  body: unknown,
+  turnoId: string,
+  turnoNumero: number | null,
+  usuarioId: string,
+  nota: string
+): UltimoCierreTurno | null {
+  if (!body || typeof body !== 'object') return null;
+  const obj = body as Record<string, unknown>;
+  const src =
+    obj.cierre && typeof obj.cierre === 'object'
+      ? (obj.cierre as Record<string, unknown>)
+      : obj.resumen && typeof obj.resumen === 'object'
+        ? (obj.resumen as Record<string, unknown>)
+        : obj;
+
+  const esperado = normalizarMontosPorMonedaSiPresente(src.esperado);
+  const contado = normalizarMontosPorMonedaSiPresente(src.contado);
+  const diferencia = normalizarMontosPorMonedaSiPresente(src.diferencia);
+  if (!esperado || !contado || !diferencia) return null;
+
+  const cerradoEn =
+    typeof src.cerrado_en === 'string' && Number.isFinite(Date.parse(src.cerrado_en))
+      ? src.cerrado_en
+      : new Date().toISOString();
+
+  return {
+    turno_id: turnoId,
+    turno_numero: turnoNumero,
+    usuario_id: usuarioId,
+    cerrado_en: cerradoEn,
+    nota,
+    esperado,
+    contado,
+    diferencia,
+  };
+}
+
+async function enviarCerrarTurnoCola(
+  reg: RegistroColaEnvio,
+  usuario: UsuarioSesion | null
+): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
+  const usuarioId = reg.usuario_id ?? usuario?.id ?? '';
+  const turnoId = reg.turno_id ?? reg.venta_id;
+  if (!turnoId) {
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'SALTADA';
+  }
+
+  // Asegurar que no queden ventas ni movimientos de caja pendientes antes del cierre
+  const colaActual = await listarColaEnvio();
+  const hayPreviosPendientes = colaActual.some((item) => {
+    if (item.clave === reg.clave || item.estado !== 'pendiente') return false;
+    if (item.tipo === 'abrir_turno' && (item.turno_id ?? item.venta_id) === turnoId) {
+      return true;
+    }
+    if (item.tipo === 'mov_caja' && item.turno_id === turnoId) {
+      return true;
+    }
+    if (item.tipo === 'venta') {
+      return true;
+    }
+    return false;
+  });
+
+  if (hayPreviosPendientes) {
+    return 'SALTADA';
+  }
+
+  const aperturaRechazada = await leerRegistroColaEnvio(claveCola('abrir_turno', turnoId));
+  if (aperturaRechazada) {
+    return 'SALTADA';
+  }
+
+  const payloadObj = reg.payload_caja ?? {};
+  const contado = normalizarMontosPorMonedaSync(payloadObj.contado);
+  const nota = typeof payloadObj.nota === 'string' ? payloadObj.nota.trim().slice(0, 200) : '';
+
+  const bodyEnvio: Record<string, unknown> = { contado };
+  if (nota) {
+    bodyEnvio.nota = nota;
+  }
+
+  try {
+    const resp = await apiFetch(`/turnos/${encodeURIComponent(turnoId)}/cerrar`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(bodyEnvio),
+    });
+
+    if (resp.status === 401) {
+      notificarSesionExpirada('Inicia sesión de nuevo para cerrar la caja en el servidor.');
+      return 'NO_AUTORIZADO';
+    }
+
+    if (resp.status === 400 || resp.status === 403 || resp.status === 404 || resp.status === 409) {
+      const body = (await resp.json().catch(() => null)) as unknown;
+      const msg = extraerMensajeErrorServidor(
+        body,
+        'No se pudo cerrar la caja en el servidor.'
+      );
+      await guardarRegistroColaEnvio({
+        ...reg,
+        estado: 'rechazada',
+        error: msg,
+        intentos: reg.intentos + 1,
+      });
+      return 'RECHAZADA';
+    }
+
+    if (resp.status === 429 || resp.status >= 500 || !resp.ok) {
+      await guardarRegistroColaEnvio({
+        ...reg,
+        intentos: reg.intentos + 1,
+      });
+      return 'REINTENTAR';
+    }
+
+    const body = (await resp.json().catch(() => null)) as unknown;
+    const localPrev = usuarioId ? await leerTurnoActualLocal(usuarioId) : null;
+
+    if (usuarioId && (usuario?.rol === 'DUENO' || usuario?.rol === 'ADMIN')) {
+      const resumen = extraerResumenCierreServidor(
+        body,
+        turnoId,
+        localPrev?.numero ?? null,
+        usuarioId,
+        nota
+      );
+      if (resumen) {
+        await guardarUltimoCierreTurno(usuarioId, resumen);
+      }
+    }
+
+    if (usuarioId && localPrev && localPrev.id === turnoId) {
+      await guardarTurnoActualLocal(usuarioId, null);
+    }
+
+    await quitarRegistroColaEnvio(reg.clave);
+    return 'ENVIADA';
+  } catch {
+    await guardarRegistroColaEnvio({
+      ...reg,
+      intentos: reg.intentos + 1,
+    });
+    return 'REINTENTAR';
+  }
+}
+
+async function procesarColaEnvio(usuario?: UsuarioSesion | null): Promise<{
   huboCambiosLocales: boolean;
   noAutorizado: boolean;
   colaVaciada: boolean;
@@ -1743,33 +2513,54 @@ async function procesarColaEnvio(): Promise<{
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return { huboCambiosLocales: false, noAutorizado: false, colaVaciada: false };
   }
-  if (!leerSesionServidor()?.token) {
+  const sesion = leerSesionServidor();
+  if (!sesion?.token) {
     return { huboCambiosLocales: false, noAutorizado: false, colaVaciada: false };
   }
+  const usuarioActivo = usuario ?? sesion.usuario;
 
   const corteRes = await verificarOCrearCorteDesdeStockSiFalta();
   if (corteRes.noAutorizado) {
     return { huboCambiosLocales: false, noAutorizado: true, colaVaciada: false };
-  }
-  if (!corteRes.corteEn) {
-    return { huboCambiosLocales: false, noAutorizado: false, colaVaciada: false };
   }
 
   const cola = await listarColaEnvio();
   const pendientes = cola.filter((r) => r.estado === 'pendiente');
   let huboCambiosLocales = false;
   let detenidoPorRed = false;
+  let huboSaltadaPorCorte = false;
 
   for (const reg of pendientes) {
     let res: 'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO';
-    if (reg.tipo === 'venta') {
-      res = await enviarVentaCola(reg, corteRes.corteEn);
+    if (reg.tipo === 'venta' || reg.tipo === 'mov' || reg.tipo === 'anular_mov') {
+      if (!corteRes.corteEn) {
+        huboSaltadaPorCorte = true;
+        continue;
+      }
+      if (reg.tipo === 'venta') {
+        res = await enviarVentaCola(reg, corteRes.corteEn);
+      } else if (reg.tipo === 'mov') {
+        res = await enviarMovimientoCola(reg, corteRes.corteEn);
+      } else {
+        res = await enviarAnulacionMovCola(reg, corteRes.corteEn);
+      }
     } else if (reg.tipo === 'anular') {
       res = await enviarAnulacionCola(reg);
-    } else if (reg.tipo === 'mov') {
-      res = await enviarMovimientoCola(reg, corteRes.corteEn);
+    } else if (reg.tipo === 'abrir_turno') {
+      if (reg.usuario_id && usuarioActivo?.id && reg.usuario_id !== usuarioActivo.id) {
+        continue;
+      }
+      res = await enviarAbrirTurnoCola(reg, usuarioActivo);
+    } else if (reg.tipo === 'mov_caja') {
+      if (reg.usuario_id && usuarioActivo?.id && reg.usuario_id !== usuarioActivo.id) {
+        continue;
+      }
+      res = await enviarMovimientoCajaCola(reg, usuarioActivo);
     } else {
-      res = await enviarAnulacionMovCola(reg, corteRes.corteEn);
+      if (reg.usuario_id && usuarioActivo?.id && reg.usuario_id !== usuarioActivo.id) {
+        continue;
+      }
+      res = await enviarCerrarTurnoCola(reg, usuarioActivo);
     }
 
     if (res === 'NO_AUTORIZADO') {
@@ -1787,7 +2578,7 @@ async function procesarColaEnvio(): Promise<{
   return {
     huboCambiosLocales,
     noAutorizado: false,
-    colaVaciada: !detenidoPorRed,
+    colaVaciada: !detenidoPorRed && !huboSaltadaPorCorte,
   };
 }
 
@@ -2734,6 +3525,333 @@ async function bajarCambiosDelServidor(): Promise<{
   }
 }
 
+async function reconciliarTurnoConServidor(
+  usuario: UsuarioSesion
+): Promise<{
+  ok: boolean;
+  noAutorizado: boolean;
+  huboCambiosLocales: boolean;
+}> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+  if (!leerSesionServidor()?.token) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  const cola = await listarColaEnvio();
+  const hayCajaPendiente = cola.some(
+    (r) =>
+      esTipoCajaCola(r.tipo) &&
+      r.estado === 'pendiente' &&
+      (!r.usuario_id || r.usuario_id === usuario.id)
+  );
+  if (hayCajaPendiente) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  const res = await consultarTurnoActualServidor();
+  if (res.noAutorizado) {
+    return { ok: false, noAutorizado: true, huboCambiosLocales: false };
+  }
+  if (!res.ok) {
+    return { ok: false, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  const turnoLocal = await leerTurnoActualLocal(usuario.id);
+  const turnoServidor = normalizarTurnoServidor(res.rawTurno, usuario.id);
+
+  if (turnoServidor) {
+    const idsServidor = new Set(turnoServidor.movimientos.map((m) => m.id));
+    const movsLocalesRechazados = (turnoLocal?.movimientos ?? []).filter(
+      (m) => m.pendiente_envio && !idsServidor.has(m.id)
+    );
+    const actualizado: TurnoActualLocal = {
+      ...turnoServidor,
+      movimientos: [...turnoServidor.movimientos, ...movsLocalesRechazados],
+      pendiente_envio: false,
+    };
+
+    const igual =
+      turnoLocal &&
+      turnoLocal.id === actualizado.id &&
+      turnoLocal.numero === actualizado.numero &&
+      turnoLocal.estado === actualizado.estado &&
+      turnoLocal.abierto_en === actualizado.abierto_en &&
+      JSON.stringify(turnoLocal.fondo) === JSON.stringify(actualizado.fondo) &&
+      JSON.stringify(turnoLocal.movimientos) === JSON.stringify(actualizado.movimientos);
+
+    if (!igual) {
+      await guardarTurnoActualLocal(usuario.id, actualizado);
+      return { ok: true, noAutorizado: false, huboCambiosLocales: true };
+    }
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  if (turnoLocal) {
+    const aperturaRechazada = cola.some(
+      (r) =>
+        r.tipo === 'abrir_turno' &&
+        r.estado === 'rechazada' &&
+        (r.turno_id ?? r.venta_id) === turnoLocal.id
+    );
+    if (!aperturaRechazada) {
+      await guardarTurnoActualLocal(usuario.id, null);
+      emitirAvisoSync({
+        tipo: 'info',
+        texto: 'Tu caja fue cerrada por el dueño',
+      });
+      return { ok: true, noAutorizado: false, huboCambiosLocales: true };
+    }
+  }
+
+  return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+}
+
+export async function abrirTurnoCajaLocal(params: {
+  usuario: UsuarioSesion;
+  fondo: MontosPorMoneda;
+}): Promise<TurnoActualLocal> {
+  const { usuario } = params;
+  const existente = await leerTurnoActualLocal(usuario.id);
+  if (existente) {
+    return existente;
+  }
+
+  const fondoNormalizado: MontosPorMoneda = {
+    CUP: Math.max(0, Math.trunc(params.fondo.CUP || 0)),
+    USD: Math.max(0, Math.trunc(params.fondo.USD || 0)),
+    EUR: Math.max(0, Math.trunc(params.fondo.EUR || 0)),
+    MLC: Math.max(0, Math.trunc(params.fondo.MLC || 0)),
+  };
+
+  const turnoId = generarId();
+  const ahoraIso = new Date().toISOString();
+  const nuevoTurno: TurnoActualLocal = {
+    id: turnoId,
+    numero: null,
+    usuario_id: usuario.id,
+    abierto_en: ahoraIso,
+    fondo: fondoNormalizado,
+    estado: 'ABIERTO',
+    movimientos: [],
+    pendiente_envio: true,
+  };
+
+  await guardarTurnoActualLocal(usuario.id, nuevoTurno);
+  await guardarRegistroColaEnvio({
+    clave: claveCola('abrir_turno', turnoId),
+    tipo: 'abrir_turno',
+    venta_id: turnoId,
+    turno_id: turnoId,
+    usuario_id: usuario.id,
+    payload_caja: {
+      id: turnoId,
+      fondo: fondoNormalizado,
+    },
+    creado_en: ahoraIso,
+    estado: 'pendiente',
+    error: null,
+    intentos: 0,
+  });
+  await emitirEstadoSync();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine && leerSesionServidor()?.token) {
+    await (colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio(usuario);
+          if (res.huboCambiosLocales) huboCambios = true;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      }));
+  }
+
+  return (await leerTurnoActualLocal(usuario.id)) ?? nuevoTurno;
+}
+
+export async function registrarMovimientoTurnoLocal(params: {
+  usuario: UsuarioSesion;
+  tipo: TipoMovimientoTurnoCaja;
+  moneda: Moneda;
+  importeCentavos: number;
+  nota: string;
+}): Promise<TurnoActualLocal> {
+  const { usuario } = params;
+  const permitidos = tiposMovimientoPermitidosParaRol(usuario.rol).map((t) => t.id);
+  if (!permitidos.includes(params.tipo)) {
+    throw new Error('No tienes permiso para registrar este tipo de movimiento.');
+  }
+
+  const importe = Math.trunc(params.importeCentavos);
+  if (!Number.isFinite(importe) || importe < 1) {
+    throw new Error('El importe debe ser mayor que cero.');
+  }
+
+  const notaLimpia = params.nota.trim();
+  if (notaLimpia.length < 3 || notaLimpia.length > 200) {
+    throw new Error('La nota debe tener entre 3 y 200 caracteres.');
+  }
+
+  const turno = await leerTurnoActualLocal(usuario.id);
+  if (!turno) {
+    throw new Error('No hay una caja abierta.');
+  }
+  if (turno.estado === 'CERRANDO') {
+    throw new Error('Tu caja está cerrándose.');
+  }
+
+  const movId = generarId();
+  const ahoraIso = new Date().toISOString();
+  const nuevoMov: MovimientoTurnoCaja = {
+    id: movId,
+    tipo: params.tipo,
+    moneda: params.moneda,
+    importe_centavos: importe,
+    nota: notaLimpia,
+    creado_en: ahoraIso,
+    usuario_id: usuario.id,
+    usuario_nombre: usuario.nombre,
+    pendiente_envio: true,
+  };
+
+  const turnoActualizado: TurnoActualLocal = {
+    ...turno,
+    movimientos: [...turno.movimientos, nuevoMov],
+  };
+
+  await guardarTurnoActualLocal(usuario.id, turnoActualizado);
+  await guardarRegistroColaEnvio({
+    clave: claveCola('mov_caja', movId),
+    tipo: 'mov_caja',
+    venta_id: movId,
+    mov_id: movId,
+    turno_id: turno.id,
+    usuario_id: usuario.id,
+    payload_caja: {
+      id: movId,
+      tipo: params.tipo,
+      moneda: params.moneda,
+      importe_centavos: importe,
+      nota: notaLimpia,
+    },
+    creado_en: ahoraIso,
+    estado: 'pendiente',
+    error: null,
+    intentos: 0,
+  });
+  await emitirEstadoSync();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine && leerSesionServidor()?.token) {
+    await (colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio(usuario);
+          if (res.huboCambiosLocales) huboCambios = true;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      }));
+  }
+
+  return (await leerTurnoActualLocal(usuario.id)) ?? turnoActualizado;
+}
+
+export async function cerrarTurnoCajaLocal(params: {
+  usuario: UsuarioSesion;
+  contado: MontosPorMoneda;
+  nota?: string;
+}): Promise<{
+  cerradaEnServidor: boolean;
+  ultimoCierre: UltimoCierreTurno | null;
+}> {
+  const { usuario } = params;
+  const turno = await leerTurnoActualLocal(usuario.id);
+  if (!turno) {
+    throw new Error('No hay una caja abierta.');
+  }
+  if (turno.estado === 'CERRANDO') {
+    throw new Error('Tu caja ya está cerrándose.');
+  }
+
+  const contadoNormalizado: MontosPorMoneda = {
+    CUP: Math.max(0, Math.trunc(params.contado.CUP || 0)),
+    USD: Math.max(0, Math.trunc(params.contado.USD || 0)),
+    EUR: Math.max(0, Math.trunc(params.contado.EUR || 0)),
+    MLC: Math.max(0, Math.trunc(params.contado.MLC || 0)),
+  };
+  const notaLimpia = (params.nota ?? '').trim().slice(0, 200);
+  const ahoraIso = new Date().toISOString();
+
+  await guardarTurnoActualLocal(usuario.id, {
+    ...turno,
+    estado: 'CERRANDO',
+  });
+
+  await guardarRegistroColaEnvio({
+    clave: claveCola('cerrar_turno', turno.id),
+    tipo: 'cerrar_turno',
+    venta_id: turno.id,
+    turno_id: turno.id,
+    usuario_id: usuario.id,
+    payload_caja: {
+      contado: contadoNormalizado,
+      nota: notaLimpia,
+    },
+    creado_en: ahoraIso,
+    estado: 'pendiente',
+    error: null,
+    intentos: 0,
+  });
+  await emitirEstadoSync();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine && leerSesionServidor()?.token) {
+    await (colaPush = colaPush
+      .catch(() => undefined)
+      .then(async () => {
+        encolandoSync = true;
+        await emitirEstadoSync();
+        let huboCambios = false;
+        try {
+          const res = await procesarColaEnvio(usuario);
+          if (res.huboCambiosLocales) huboCambios = true;
+        } finally {
+          encolandoSync = false;
+          await emitirEstadoSync();
+          if (huboCambios) {
+            emitirDatosActualizados();
+          }
+        }
+      }));
+  }
+
+  const turnoDespues = await leerTurnoActualLocal(usuario.id);
+  const cerradaEnServidor = turnoDespues === null;
+  const ultimoCierre =
+    cerradaEnServidor && (usuario.rol === 'DUENO' || usuario.rol === 'ADMIN')
+      ? await leerUltimoCierreTurno(usuario.id, usuario.rol)
+      : null;
+
+  return { cerradaEnServidor, ultimoCierre };
+}
+
 export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<void> {
   if (sincronizandoAhora) {
     return colaPush;
@@ -2765,9 +3883,13 @@ export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<
         if (pullRes.huboCambiosLocales) huboCambiosTotales = true;
         if (pullRes.noAutorizado) return;
 
-        const ventasRes = await procesarColaEnvio();
+        const ventasRes = await procesarColaEnvio(usuario);
         if (ventasRes.huboCambiosLocales) huboCambiosTotales = true;
         if (ventasRes.noAutorizado) return;
+
+        const turnoRes = await reconciliarTurnoConServidor(usuario);
+        if (turnoRes.huboCambiosLocales) huboCambiosTotales = true;
+        if (turnoRes.noAutorizado) return;
 
         const invRes = await bajarInventarioDelServidor();
         if (invRes.huboCambiosLocales) huboCambiosTotales = true;
@@ -3026,6 +4148,7 @@ export async function notificarCambioLocalSync(params: {
     return;
   }
 
+  if (params.tipo !== 'config' && params.tipo !== 'producto') return;
   if (!puedeUsuarioSubir(params.usuario)) return;
 
   await encolarPendientes(params.tipo, idsUnicos);
