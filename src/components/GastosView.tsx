@@ -97,6 +97,7 @@ export function GastosView({ usuario }: GastosViewProps) {
   const [motivo, setMotivo] = useState('');
   const [errorAnular, setErrorAnular] = useState<string | null>(null);
   const [trabajando, setTrabajando] = useState(false);
+  const [deteniendo, setDeteniendo] = useState<DocServidor<PlantillaData> | null>(null);
 
   const cargaEnCurso = useRef(false);
 
@@ -291,7 +292,6 @@ export function GastosView({ usuario }: GastosViewProps) {
   };
 
   const detener = async (p: DocServidor<PlantillaData>) => {
-    if (!window.confirm(`¿Dejar de repetir "${p.data.descripcion}"? Los gastos ya creados se quedan.`)) return;
     setTrabajando(true);
     try {
       const hoy = hoyCuba();
@@ -309,8 +309,10 @@ export function GastosView({ usuario }: GastosViewProps) {
       } else {
         await cargar();
       }
+      setDeteniendo(null);
     } catch {
       setError('Sin conexión.');
+      setDeteniendo(null);
     } finally {
       setTrabajando(false);
     }
@@ -400,7 +402,7 @@ export function GastosView({ usuario }: GastosViewProps) {
               <button
                 type="button"
                 disabled={trabajando}
-                onClick={() => void detener(p)}
+                onClick={() => setDeteniendo(p)}
                 className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-300 disabled:opacity-50"
               >
                 Detener
@@ -659,6 +661,39 @@ export function GastosView({ usuario }: GastosViewProps) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {deteniendo && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-3.5">
+            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Dejar de repetir</h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              «{deteniendo.data.descripcion}» ya no se creará más. Los gastos ya creados se quedan.
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={trabajando}
+                onClick={() => setDeteniendo(null)}
+                className="flex-1 min-h-[48px] rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-700 dark:text-slate-300"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={trabajando}
+                onClick={() => void detener(deteniendo)}
+                className="flex-1 min-h-[48px] rounded-xl bg-amber-600 text-sm font-extrabold text-white disabled:opacity-50"
+              >
+                {trabajando ? 'Deteniendo...' : 'Detener'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
