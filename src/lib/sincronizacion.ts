@@ -1715,6 +1715,9 @@ async function enviarMovimientoCola(
   if (mov.tipo === 'AJUSTE_CONTEO') {
     payload.signo = mov.signo;
   }
+  if (mov.tipo === 'ENTRADA' && mov.pago_caja) {
+    payload.pago = mov.pago_caja;
+  }
 
   try {
     const resp = await apiFetch('/movimientos', {

@@ -907,6 +907,7 @@ export async function registrarMovimientoInventario(params: {
   fechaVencimiento: string | null;
   moneda: Moneda;
   importeCentavos: number;
+  pagoCaja?: { moneda: Moneda; via: 'EFECTIVO' | 'TRANSFERENCIA'; importe_centavos: number } | null;
   nota: string;
   usuario: UsuarioSesion;
 }): Promise<void> {
@@ -955,6 +956,7 @@ export async function registrarMovimientoInventario(params: {
     importe_cup_centavos: importeCup,
     venta_id: null,
     conteo_id: null,
+    ...(params.tipo === 'ENTRADA' && params.pagoCaja && params.pagoCaja.importe_centavos > 0 ? { pago_caja: params.pagoCaja } : {}),
     nota: params.nota.trim() || params.tipo,
     fecha,
     hora,

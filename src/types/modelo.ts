@@ -196,6 +196,8 @@ export interface MovimientoInventario {
   importe_cup_centavos: number;
   venta_id: string | null;
   conteo_id: string | null;
+  /** Con qué se pagó esta compra (sale de la caja general). Solo en entradas. */
+  pago_caja?: { moneda: Moneda; via: 'EFECTIVO' | 'TRANSFERENCIA'; importe_centavos: number } | null;
   nota: string;
   fecha: string;
   hora: string;

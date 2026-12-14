@@ -9,7 +9,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   alternarEstadoProducto,
   anularMovimientoInventario,
@@ -25,6 +25,7 @@ import {
 } from '../lib/calculos';
 import {
   convertirACupCentavos,
+  convertirEntreMonedas,
   formatearCantidad,
   formatearCentavos,
   formatearMoneda,
@@ -96,6 +97,22 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
   const [movVencimiento, setMovVencimiento] = useState('');
   const [movMoneda, setMovMoneda] = useState<Moneda>('CUP');
   const [movImporteTexto, setMovImporteTexto] = useState('');
+  const [movPago, setMovPago] = useState('EFECTIVO');
+  const [movPagoMoneda, setMovPagoMoneda] = useState<Moneda>('CUP');
+  const [movPagoTexto, setMovPagoTexto] = useState('');
+  const movPagoEditado = useRef(false);
+
+  // Sugerencia del importe pagado (en la moneda de pago) mientras no lo hayas escrito tú.
+  useEffect(() => {
+    if (movPagoEditado.current) return;
+    const base = parsearTextoACentavos(movImporteTexto);
+    if (base <= 0) {
+      setMovPagoTexto('');
+      return;
+    }
+    const c = convertirEntreMonedas(base, movMoneda, movPagoMoneda, configuracion.tasas_actuales);
+    setMovPagoTexto(c > 0 ? (c / 100).toFixed(2) : '');
+  }, [movImporteTexto, movMoneda, movPagoMoneda, configuracion.tasas_actuales]);
   const [movNota, setMovNota] = useState('');
 
   // Conteo físico
@@ -294,6 +311,10 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     setMovVencimiento('');
     setMovMoneda(p.moneda_costo);
     setMovImporteTexto('');
+    setMovPago('EFECTIVO');
+    setMovPagoMoneda(p.moneda_costo);
+    setMovPagoTexto('');
+    movPagoEditado.current = false;
     setMovNota('');
     setErrorForm(null);
   };
@@ -306,6 +327,12 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
     try {
       const cant = parsearTextoAMilesimas(movCantidadTexto);
       const importe = parsearTextoACentavos(movImporteTexto);
+      let pagoCaja: { moneda: Moneda; via: 'EFECTIVO' | 'TRANSFERENCIA'; importe_centavos: number } | null = null;
+      if (movTipo === 'ENTRADA' && importe > 0 && movPago !== 'NINGUNO') {
+        const pagado = parsearTextoACentavos(movPagoTexto);
+        if (pagado <= 0) throw new Error(`Escribe cuánto pagaste en ${movPagoMoneda}, o elige "No descontar de la caja general".`);
+        pagoCaja = { moneda: movPagoMoneda, via: movPago as 'EFECTIVO' | 'TRANSFERENCIA', importe_centavos: pagado };
+      }
       await registrarMovimientoInventario({
         productoId: movProd.id,
         tipo: movTipo,
@@ -314,6 +341,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
         fechaVencimiento: movVencimiento || null,
         moneda: movMoneda,
         importeCentavos: importe,
+        pagoCaja,
         nota: movNota,
         usuario,
       });
@@ -1230,6 +1258,60 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {movTipo === 'ENTRADA' && parsearTextoACentavos(movImporteTexto) > 0 && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 space-y-1.5">
+                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300">¿Cómo pagaste esta compra?</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <select
+                    aria-label="Vía de pago"
+                    value={movPago}
+                    onChange={(e) => setMovPago(e.target.value)}
+                    className="col-span-2 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 text-xs font-bold text-slate-900 dark:text-white"
+                  >
+                    <option value="EFECTIVO">En efectivo</option>
+                    <option value="TRANSFERENCIA">Por transferencia</option>
+                    <option value="NINGUNO">No descontar de la caja general</option>
+                  </select>
+                  {movPago !== 'NINGUNO' && (
+                    <select
+                      aria-label="Moneda del pago"
+                      value={movPagoMoneda}
+                      onChange={(e) => {
+                        movPagoEditado.current = false;
+                        setMovPagoMoneda(e.target.value as Moneda);
+                      }}
+                      className="min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 text-xs font-bold text-slate-900 dark:text-white"
+                    >
+                      {MONEDAS.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                {movPago !== 'NINGUNO' && (
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Importe pagado"
+                    value={movPagoTexto}
+                    onChange={(e) => {
+                      movPagoEditado.current = true;
+                      setMovPagoTexto(e.target.value);
+                    }}
+                    placeholder={`Cuánto pagaste en ${movPagoMoneda}`}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
+                  />
+                )}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {movPago === 'NINGUNO'
+                    ? 'Solo queda registrada la entrada: el dinero no baja de la caja general.'
+                    : 'Este dinero sale de la caja general (el Dueño la ve en Caja → General).'}
+                </p>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <div>
