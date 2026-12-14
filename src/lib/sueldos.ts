@@ -52,7 +52,23 @@ export interface CierreSemana {
   aprobado_en: string | null;
 }
 
+export interface PagoSueldo {
+  id: string;
+  usuario_id: string;
+  usuario_nombre: string;
+  moneda: 'CUP' | 'USD' | 'EUR' | 'MLC';
+  via: 'EFECTIVO' | 'TRANSFERENCIA';
+  importe_centavos: number;
+  sueldo_cup_centavos: number;
+  pagado_por_nombre: string;
+  pagado_en: string;
+  anulado_motivo: string | null;
+  anulado_por_nombre: string | null;
+  anulado_en: string | null;
+}
+
 export interface RespuestaSemana {
+  pagos?: PagoSueldo[];
   calculo: CalculoSemana;
   cierre: CierreSemana | null;
   termino: boolean;
@@ -108,6 +124,12 @@ const accionSemana = (accion: 'cerrar' | 'aprobar' | 'reabrir', desde: string) =
 export const cerrarSemana = (desde: string) => accionSemana('cerrar', desde);
 export const aprobarSemana = (desde: string) => accionSemana('aprobar', desde);
 export const reabrirSemana = (desde: string) => accionSemana('reabrir', desde);
+
+export const pagarSueldo = (p: { desde: string; usuario_id: string; moneda: string; via: string; importe_centavos: number }) =>
+  pedir<{ ok: boolean }>('/sueldos/semana/pagar', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(p) }, 'No se pudo registrar el pago.');
+
+export const anularPagoSueldo = (p: { desde: string; usuario_id: string; motivo: string }) =>
+  pedir<{ ok: boolean }>('/sueldos/semana/anular-pago', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(p) }, 'No se pudo anular el pago.');
 
 export async function listarConfigsSueldo(): Promise<DocConfigSueldo[]> {
   const r = await pedir<{ docs: DocConfigSueldo[] }>('/docs/sueldo_config', {}, 'No se pudo leer los sueldos.');

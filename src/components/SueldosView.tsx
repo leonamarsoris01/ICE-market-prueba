@@ -1,9 +1,12 @@
 import { CheckCircle2, ChevronLeft, ChevronRight, Lock, RefreshCw, Trophy, Unlock } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { formatearMoneda, parsearTextoACentavos } from '../lib/dinero';
+import { convertirDesdeCupCentavos, formatearMoneda, parsearTextoACentavos } from '../lib/dinero';
 import { fechaCorta, sumarDias } from '../lib/gastos';
 import {
+  anularPagoSueldo,
   aprobarSemana,
+  pagarSueldo,
+  type FilaSueldo,
   cerrarSemana,
   guardarConfigSueldo,
   listarConfigsSueldo,
@@ -16,7 +19,7 @@ import {
   type RespuestaSemana,
 } from '../lib/sueldos';
 import { apiFetch } from '../lib/servidor';
-import type { UsuarioSesion } from '../types/modelo';
+import type { Moneda, TasasSnapshot, UsuarioSesion } from '../types/modelo';
 
 interface UsuarioListado {
   id: string;
@@ -26,6 +29,17 @@ interface UsuarioListado {
 }
 
 type Accion = 'cerrar' | 'aprobar' | 'reabrir';
+
+const OPCIONES_PAGO: Array<{ valor: string; texto: string }> = [
+  { valor: 'CUP|EFECTIVO', texto: 'CUP en efectivo' },
+  { valor: 'CUP|TRANSFERENCIA', texto: 'CUP por transferencia' },
+  { valor: 'USD|EFECTIVO', texto: 'USD en efectivo' },
+  { valor: 'USD|TRANSFERENCIA', texto: 'USD por transferencia' },
+  { valor: 'EUR|EFECTIVO', texto: 'EUR en efectivo' },
+  { valor: 'EUR|TRANSFERENCIA', texto: 'EUR por transferencia' },
+  { valor: 'MLC|EFECTIVO', texto: 'MLC en efectivo' },
+  { valor: 'MLC|TRANSFERENCIA', texto: 'MLC por transferencia' },
+];
 
 const CLASE_INPUT =
   'w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white';
@@ -59,6 +73,82 @@ export function SueldosView({ usuario }: SueldosViewProps) {
   const [confirmar, setConfirmar] = useState<Accion | null>(null);
   const [trabajando, setTrabajando] = useState(false);
   const pedidoActual = useRef(0);
+
+  const [pagando, setPagando] = useState<FilaSueldo | null>(null);
+  const [anulandoPago, setAnulandoPago] = useState<FilaSueldo | null>(null);
+  const [formaPago, setFormaPago] = useState('CUP|EFECTIVO');
+  const [importePago, setImportePago] = useState('');
+  const [motivoAnular, setMotivoAnular] = useState('');
+  const [errorPago, setErrorPago] = useState<string | null>(null);
+  const [tasas, setTasas] = useState<TasasSnapshot | null>(null);
+  const importeEditado = useRef(false);
+
+  const sugerirImporte = useCallback(
+    (forma: string, f: FilaSueldo, t: TasasSnapshot | null) => {
+      const mon = forma.split('|')[0] as Moneda;
+      if (mon === 'CUP') return centavosATexto(f.total_cup_centavos);
+      return t ? centavosATexto(convertirDesdeCupCentavos(f.total_cup_centavos, mon, t)) : '';
+    },
+    []
+  );
+
+  const abrirPago = async (f: FilaSueldo) => {
+    setErrorPago(null);
+    importeEditado.current = false;
+    setFormaPago('CUP|EFECTIVO');
+    setImportePago(centavosATexto(f.total_cup_centavos));
+    setPagando(f);
+    try {
+      const resp = await apiFetch('/docs/config/global', { cache: 'no-store' });
+      const c = (await resp.json().catch(() => null)) as { data?: { tasas_actuales?: TasasSnapshot } } | null;
+      if (resp.ok && c?.data?.tasas_actuales) setTasas(c.data.tasas_actuales);
+    } catch {
+      /* sin tasas: solo CUP */
+    }
+  };
+
+  const confirmarPago = async () => {
+    if (!pagando) return;
+    const [moneda, via] = formaPago.split('|');
+    const importe = parsearTextoACentavos(importePago);
+    if (!(importe > 0)) {
+      setErrorPago('Escribe el importe que vas a pagar.');
+      return;
+    }
+    setTrabajando(true);
+    setErrorPago(null);
+    try {
+      await pagarSueldo({ desde: semana, usuario_id: pagando.usuario_id, moneda, via, importe_centavos: importe });
+      setAviso(`Pago registrado: ${pagando.nombre}. Salió de la caja general.`);
+      setPagando(null);
+      await cargar();
+    } catch (e) {
+      setErrorPago(e instanceof Error ? e.message : 'No se pudo registrar el pago.');
+    } finally {
+      setTrabajando(false);
+    }
+  };
+
+  const confirmarAnularPago = async () => {
+    if (!anulandoPago) return;
+    if (motivoAnular.trim().length < 3) {
+      setErrorPago('Escribe el motivo (mínimo 3 letras).');
+      return;
+    }
+    setTrabajando(true);
+    setErrorPago(null);
+    try {
+      await anularPagoSueldo({ desde: semana, usuario_id: anulandoPago.usuario_id, motivo: motivoAnular.trim() });
+      setAviso('Pago anulado. El dinero volvió a la caja general.');
+      setAnulandoPago(null);
+      setMotivoAnular('');
+      await cargar();
+    } catch (e) {
+      setErrorPago(e instanceof Error ? e.message : 'No se pudo anular el pago.');
+    } finally {
+      setTrabajando(false);
+    }
+  };
 
   const [configAbierta, setConfigAbierta] = useState(false);
 
@@ -215,6 +305,29 @@ export function SueldosView({ usuario }: SueldosViewProps) {
                       <span className="font-bold">· sin llegar a la meta</span>
                     )}
                   </p>
+                  {cierre?.estado === 'APROBADA' && f.total_cup_centavos > 0 && (() => {
+                    const pago = (datos?.pagos ?? []).find((x) => x.usuario_id === f.usuario_id && !x.anulado_en);
+                    if (pago)
+                      return (
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1.5">
+                          <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                            Pagado el {new Date(pago.pagado_en).toLocaleDateString('es-ES')} · {formatearMoneda(pago.importe_centavos, pago.moneda)} {pago.via === 'EFECTIVO' ? 'en efectivo' : 'por transferencia'}
+                          </p>
+                          {esDueno && (
+                            <button type="button" onClick={() => { setErrorPago(null); setMotivoAnular(''); setAnulandoPago(f); }} className="text-[11px] font-bold text-red-600 dark:text-red-400 underline">
+                              Anular pago
+                            </button>
+                          )}
+                        </div>
+                      );
+                    return esDueno ? (
+                      <button type="button" onClick={() => void abrirPago(f)} className="w-full min-h-[44px] rounded-xl bg-emerald-600 text-sm font-extrabold text-white">
+                        Pagar sueldo
+                      </button>
+                    ) : (
+                      <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">Pendiente de pago (lo paga el Dueño).</p>
+                    );
+                  })()}
                   <p className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
                     Base {cup(f.base_cup_centavos)} + bono {cup(f.bono_cup_centavos)} ({bpATexto(f.bono_bp)}% de la ganancia neta)
                   </p>
@@ -289,6 +402,56 @@ export function SueldosView({ usuario }: SueldosViewProps) {
       )}
 
       {esDueno && <ConfigSueldos abierta={configAbierta} onAlternar={() => setConfigAbierta((v) => !v)} onGuardado={() => void cargar()} />}
+
+
+      {pagando && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-3">
+            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Pagar sueldo a {pagando.nombre}</h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">Sueldo de la semana: {cup(pagando.total_cup_centavos)}. Se descuenta de la caja general.</p>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+              ¿Con qué le pagas?
+              <select
+                value={formaPago}
+                onChange={(e) => {
+                  setFormaPago(e.target.value);
+                  importeEditado.current = false;
+                  setImportePago(sugerirImporte(e.target.value, pagando, tasas));
+                }}
+                className={`${CLASE_INPUT} mt-1`}
+              >
+                {OPCIONES_PAGO.map((o) => (
+                  <option key={o.valor} value={o.valor}>{o.texto}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+              Importe en {formaPago.split('|')[0]}
+              <input inputMode="decimal" value={importePago} onChange={(e) => { importeEditado.current = true; setImportePago(e.target.value); }} className={`${CLASE_INPUT} mt-1`} />
+            </label>
+            {errorPago && <p role="alert" className="text-xs font-bold text-red-600 dark:text-red-400">{errorPago}</p>}
+            <div className="flex gap-2">
+              <button type="button" disabled={trabajando} onClick={() => setPagando(null)} className="flex-1 min-h-[48px] rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-700 dark:text-slate-300">Cancelar</button>
+              <button type="button" disabled={trabajando} onClick={() => void confirmarPago()} className="flex-1 min-h-[48px] rounded-xl bg-emerald-600 text-sm font-extrabold text-white disabled:opacity-50">{trabajando ? 'Un momento...' : 'Marcar pagado'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {anulandoPago && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-3">
+            <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Anular el pago de {anulandoPago.nombre}</h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">El dinero vuelve a la caja general y el sueldo queda como pendiente de pago.</p>
+            <input value={motivoAnular} onChange={(e) => setMotivoAnular(e.target.value)} placeholder="Motivo" maxLength={200} className={CLASE_INPUT} />
+            {errorPago && <p role="alert" className="text-xs font-bold text-red-600 dark:text-red-400">{errorPago}</p>}
+            <div className="flex gap-2">
+              <button type="button" disabled={trabajando} onClick={() => setAnulandoPago(null)} className="flex-1 min-h-[48px] rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-700 dark:text-slate-300">Cancelar</button>
+              <button type="button" disabled={trabajando} onClick={() => void confirmarAnularPago()} className="flex-1 min-h-[48px] rounded-xl bg-red-600 text-sm font-extrabold text-white disabled:opacity-50">{trabajando ? 'Un momento...' : 'Anular pago'}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {confirmar && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-xs">
