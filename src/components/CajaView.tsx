@@ -29,6 +29,7 @@ import {
   type UltimoCierreTurno,
   type UsuarioSesion,
 } from '../types/modelo';
+import { CajasNegocioView } from './CajasNegocioView';
 
 interface CajaViewProps {
   usuario: UsuarioSesion;
@@ -84,6 +85,8 @@ export const CajaView: React.FC<CajaViewProps> = ({
   onRefrescar,
 }) => {
   const puedeVerResumenCierre = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
+  const puedeVerCajasNegocio = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
+  const [subTab, setSubTab] = useState<'MI_CAJA' | 'CAJAS_NEGOCIO'>('MI_CAJA');
   const tiposPermitidos = useMemo(
     () => tiposMovimientoPermitidosParaRol(usuario.rol),
     [usuario.rol]
@@ -128,6 +131,12 @@ export const CajaView: React.FC<CajaViewProps> = ({
       setCajaRecienCerrada(false);
     }
   }, [turnoActual?.id]);
+
+  useEffect(() => {
+    if (!puedeVerCajasNegocio && subTab !== 'MI_CAJA') {
+      setSubTab('MI_CAJA');
+    }
+  }, [puedeVerCajasNegocio, subTab]);
 
   const rechazadosCaja = useMemo(
     () =>
@@ -293,6 +302,45 @@ export const CajaView: React.FC<CajaViewProps> = ({
 
   return (
     <div className="h-full overflow-y-auto px-3 py-3 space-y-3 pb-8">
+      {puedeVerCajasNegocio && (
+        <div
+          role="tablist"
+          aria-label="Secciones de caja"
+          className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-200/75 dark:bg-slate-800/80 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'MI_CAJA'}
+            onClick={() => setSubTab('MI_CAJA')}
+            className={`min-h-[40px] rounded-xl text-xs font-extrabold transition ${
+              subTab === 'MI_CAJA'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Mi caja
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'CAJAS_NEGOCIO'}
+            onClick={() => setSubTab('CAJAS_NEGOCIO')}
+            className={`min-h-[40px] rounded-xl text-xs font-extrabold transition ${
+              subTab === 'CAJAS_NEGOCIO'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Cajas del negocio
+          </button>
+        </div>
+      )}
+
+      {puedeVerCajasNegocio && subTab === 'CAJAS_NEGOCIO' ? (
+        <CajasNegocioView usuario={usuario} onRefrescarTurnoLocal={onRefrescar} />
+      ) : (
+        <>
       {avisoError && (
         <div
           role="alert"
@@ -888,6 +936,8 @@ export const CajaView: React.FC<CajaViewProps> = ({
             )}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );
