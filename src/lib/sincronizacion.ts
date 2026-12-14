@@ -182,6 +182,8 @@ export interface ResultadoComparacionStock {
 let syncDbPromise: Promise<IDBDatabase> | null = null;
 let sincronizandoAhora = false;
 let encolandoSync = false;
+let revisionCajaLocal = 0;
+let enviosCajaEnVuelo = 0;
 let colaPush: Promise<void> = Promise.resolve();
 let bajandoInventarioPromise: Promise<{
   ok: boolean;
@@ -1968,6 +1970,7 @@ async function guardarTurnoActualLocal(
   usuarioId: string,
   turno: TurnoActualLocal | null
 ): Promise<void> {
+  revisionCajaLocal++;
   const db = await abrirSyncDB();
   const tx = db.transaction([STORE_AJUSTES], 'readwrite');
   const store = tx.objectStore(STORE_AJUSTES);
@@ -2116,6 +2119,61 @@ async function consultarTurnoActualServidor(): Promise<{
   }
 }
 
+async function consultarTurnoPorIdServidor(turnoId: string): Promise<
+  | { status: 'NO_AUTORIZADO' }
+  | { status: 'NO_ENCONTRADO' }
+  | { status: 'INDETERMINADO' }
+  | { status: 'OK'; estado: string; rawTurno: unknown }
+> {
+  try {
+    const resp = await apiFetch(`/turnos/${encodeURIComponent(turnoId)}`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (resp.status === 401) {
+      notificarSesionExpirada('Tu sesión expiró. Vuelve a entrar.');
+      return { status: 'NO_AUTORIZADO' };
+    }
+    if (resp.status === 404) {
+      return { status: 'NO_ENCONTRADO' };
+    }
+    if (!resp.ok) {
+      return { status: 'INDETERMINADO' };
+    }
+    const body = (await resp.json().catch(() => null)) as unknown;
+    if (!body || typeof body !== 'object') {
+      return { status: 'INDETERMINADO' };
+    }
+    const bodyObj = body as Record<string, unknown>;
+    const rawTurno =
+      bodyObj.turno && typeof bodyObj.turno === 'object' ? bodyObj.turno : bodyObj;
+    const turnoObj = rawTurno as Record<string, unknown>;
+    const estado =
+      typeof turnoObj.estado === 'string' ? turnoObj.estado.trim().toUpperCase() : '';
+    if (!estado) {
+      return { status: 'INDETERMINADO' };
+    }
+    return {
+      status: 'OK',
+      estado,
+      rawTurno,
+    };
+  } catch {
+    return { status: 'INDETERMINADO' };
+  }
+}
+
+async function hayOperacionesCajaEnCurso(usuarioId: string): Promise<boolean> {
+  if (encolandoSync || enviosCajaEnVuelo > 0) return true;
+  const cola = await listarColaEnvio();
+  return cola.some(
+    (r) =>
+      esTipoCajaCola(r.tipo) &&
+      r.estado === 'pendiente' &&
+      (!r.usuario_id || r.usuario_id === usuarioId)
+  );
+}
+
 async function enviarAbrirTurnoCola(
   reg: RegistroColaEnvio,
   usuario: UsuarioSesion | null
@@ -2128,6 +2186,8 @@ async function enviarAbrirTurnoCola(
       : reg.turno_id ?? reg.venta_id;
   const fondo = normalizarMontosPorMonedaSync(payloadObj.fondo);
 
+  enviosCajaEnVuelo++;
+  revisionCajaLocal++;
   try {
     const resp = await apiFetch('/turnos/abrir', {
       method: 'POST',
@@ -2264,6 +2324,9 @@ async function enviarAbrirTurnoCola(
       intentos: reg.intentos + 1,
     });
     return 'REINTENTAR';
+  } finally {
+    revisionCajaLocal++;
+    enviosCajaEnVuelo = Math.max(0, enviosCajaEnVuelo - 1);
   }
 }
 
@@ -2294,6 +2357,8 @@ async function enviarMovimientoCajaCola(
     nota: typeof payloadObj.nota === 'string' ? payloadObj.nota.trim().slice(0, 200) : '',
   };
 
+  enviosCajaEnVuelo++;
+  revisionCajaLocal++;
   try {
     const resp = await apiFetch(`/turnos/${encodeURIComponent(turnoId)}/movimientos`, {
       method: 'POST',
@@ -2351,6 +2416,9 @@ async function enviarMovimientoCajaCola(
       intentos: reg.intentos + 1,
     });
     return 'REINTENTAR';
+  } finally {
+    revisionCajaLocal++;
+    enviosCajaEnVuelo = Math.max(0, enviosCajaEnVuelo - 1);
   }
 }
 
@@ -2437,6 +2505,8 @@ async function enviarCerrarTurnoCola(
     bodyEnvio.nota = nota;
   }
 
+  enviosCajaEnVuelo++;
+  revisionCajaLocal++;
   try {
     const resp = await apiFetch(`/turnos/${encodeURIComponent(turnoId)}/cerrar`, {
       method: 'POST',
@@ -2502,6 +2572,9 @@ async function enviarCerrarTurnoCola(
       intentos: reg.intentos + 1,
     });
     return 'REINTENTAR';
+  } finally {
+    revisionCajaLocal++;
+    enviosCajaEnVuelo = Math.max(0, enviosCajaEnVuelo - 1);
   }
 }
 
@@ -3347,6 +3420,9 @@ export async function reintentarEnvioRechazado(clave: string): Promise<void> {
   const reg = await leerRegistroColaEnvio(clave);
   if (!reg) return;
 
+  if (esTipoCajaCola(reg.tipo)) {
+    revisionCajaLocal++;
+  }
   await guardarRegistroColaEnvio({
     ...reg,
     estado: 'pendiente',
@@ -3539,16 +3615,13 @@ async function reconciliarTurnoConServidor(
     return { ok: false, noAutorizado: false, huboCambiosLocales: false };
   }
 
-  const cola = await listarColaEnvio();
-  const hayCajaPendiente = cola.some(
-    (r) =>
-      esTipoCajaCola(r.tipo) &&
-      r.estado === 'pendiente' &&
-      (!r.usuario_id || r.usuario_id === usuario.id)
-  );
-  if (hayCajaPendiente) {
+  // (a) No reconciliar si hay operaciones de caja en cola o en vuelo antes de la petición
+  if (await hayOperacionesCajaEnCurso(usuario.id)) {
     return { ok: true, noAutorizado: false, huboCambiosLocales: false };
   }
+
+  const revisionInicio = revisionCajaLocal;
+  const turnoLocalInicio = await leerTurnoActualLocal(usuario.id);
 
   const res = await consultarTurnoActualServidor();
   if (res.noAutorizado) {
@@ -3558,7 +3631,23 @@ async function reconciliarTurnoConServidor(
     return { ok: false, noAutorizado: false, huboCambiosLocales: false };
   }
 
+  // (a) Ignorar respuesta si el estado local o la cola de caja cambiaron mientras la petición estaba en vuelo
+  if (
+    revisionCajaLocal !== revisionInicio ||
+    (await hayOperacionesCajaEnCurso(usuario.id))
+  ) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
   const turnoLocal = await leerTurnoActualLocal(usuario.id);
+  if (
+    turnoLocal?.id !== turnoLocalInicio?.id ||
+    turnoLocal?.estado !== turnoLocalInicio?.estado ||
+    Boolean(turnoLocal?.pendiente_envio) !== Boolean(turnoLocalInicio?.pendiente_envio)
+  ) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
   const turnoServidor = normalizarTurnoServidor(res.rawTurno, usuario.id);
 
   if (turnoServidor) {
@@ -3588,14 +3677,37 @@ async function reconciliarTurnoConServidor(
     return { ok: true, noAutorizado: false, huboCambiosLocales: false };
   }
 
-  if (turnoLocal) {
-    const aperturaRechazada = cola.some(
-      (r) =>
-        r.tipo === 'abrir_turno' &&
-        r.estado === 'rechazada' &&
-        (r.turno_id ?? r.venta_id) === turnoLocal.id
-    );
-    if (!aperturaRechazada) {
+  if (!turnoLocal) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  // (b) Nunca cerrar ni borrar si la apertura local no ha sido confirmada por el servidor
+  const colaActual = await listarColaEnvio();
+  const aperturaEnCola = colaActual.some(
+    (r) =>
+      r.tipo === 'abrir_turno' &&
+      (r.turno_id ?? r.venta_id) === turnoLocal.id
+  );
+  if (turnoLocal.pendiente_envio || aperturaEnCola) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  // (c) Consultar GET /turnos/<id> antes de asumir que el dueño cerró la caja
+  const detalleTurno = await consultarTurnoPorIdServidor(turnoLocal.id);
+  if (detalleTurno.status === 'NO_AUTORIZADO') {
+    return { ok: false, noAutorizado: true, huboCambiosLocales: false };
+  }
+
+  // Re-verificar (a) después de la segunda petición
+  if (
+    revisionCajaLocal !== revisionInicio ||
+    (await hayOperacionesCajaEnCurso(usuario.id))
+  ) {
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  }
+
+  if (detalleTurno.status === 'OK') {
+    if (detalleTurno.estado === 'CERRADO') {
       await guardarTurnoActualLocal(usuario.id, null);
       emitirAvisoSync({
         tipo: 'info',
@@ -3603,9 +3715,56 @@ async function reconciliarTurnoConServidor(
       });
       return { ok: true, noAutorizado: false, huboCambiosLocales: true };
     }
+
+    if (detalleTurno.estado === 'ABIERTO') {
+      const turnoDesdeDetalle = normalizarTurnoServidor(detalleTurno.rawTurno, usuario.id);
+      if (turnoDesdeDetalle) {
+        const idsSrv = new Set(turnoDesdeDetalle.movimientos.map((m) => m.id));
+        const movsPend = turnoLocal.movimientos.filter(
+          (m) => m.pendiente_envio && !idsSrv.has(m.id)
+        );
+        await guardarTurnoActualLocal(usuario.id, {
+          ...turnoDesdeDetalle,
+          movimientos: [...turnoDesdeDetalle.movimientos, ...movsPend],
+          pendiente_envio: false,
+        });
+        return { ok: true, noAutorizado: false, huboCambiosLocales: true };
+      }
+      return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+    }
+
+    // Estado indeterminado: conservar turno local
+    return { ok: true, noAutorizado: false, huboCambiosLocales: false };
   }
 
-  return { ok: true, noAutorizado: false, huboCambiosLocales: false };
+  if (detalleTurno.status === 'NO_ENCONTRADO') {
+    // 404: conservar el turno local y reintentar la apertura idempotente con el mismo id
+    const regApertura: RegistroColaEnvio = {
+      clave: claveCola('abrir_turno', turnoLocal.id),
+      tipo: 'abrir_turno',
+      venta_id: turnoLocal.id,
+      turno_id: turnoLocal.id,
+      usuario_id: usuario.id,
+      payload_caja: {
+        id: turnoLocal.id,
+        fondo: turnoLocal.fondo,
+      },
+      creado_en: turnoLocal.abierto_en,
+      estado: 'pendiente',
+      error: null,
+      intentos: 0,
+    };
+    await guardarTurnoActualLocal(usuario.id, {
+      ...turnoLocal,
+      pendiente_envio: true,
+    });
+    await guardarRegistroColaEnvio(regApertura);
+    await enviarAbrirTurnoCola(regApertura, usuario);
+    return { ok: true, noAutorizado: false, huboCambiosLocales: true };
+  }
+
+  // INDETERMINADO (red, 5xx, etc.): conservar turno local sin cambios
+  return { ok: false, noAutorizado: false, huboCambiosLocales: false };
 }
 
 export async function abrirTurnoCajaLocal(params: {
@@ -3617,6 +3776,8 @@ export async function abrirTurnoCajaLocal(params: {
   if (existente) {
     return existente;
   }
+
+  revisionCajaLocal++;
 
   const fondoNormalizado: MontosPorMoneda = {
     CUP: Math.max(0, Math.trunc(params.fondo.CUP || 0)),
@@ -3710,6 +3871,8 @@ export async function registrarMovimientoTurnoLocal(params: {
     throw new Error('Tu caja está cerrándose.');
   }
 
+  revisionCajaLocal++;
+
   const movId = generarId();
   const ahoraIso = new Date().toISOString();
   const nuevoMov: MovimientoTurnoCaja = {
@@ -3790,6 +3953,8 @@ export async function cerrarTurnoCajaLocal(params: {
   if (turno.estado === 'CERRANDO') {
     throw new Error('Tu caja ya está cerrándose.');
   }
+
+  revisionCajaLocal++;
 
   const contadoNormalizado: MontosPorMoneda = {
     CUP: Math.max(0, Math.trunc(params.contado.CUP || 0)),

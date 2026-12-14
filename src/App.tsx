@@ -46,7 +46,11 @@ import {
   puedeConsultarTasasAutomaticamente,
   registrarConsultaAutoMs,
 } from './lib/eltoque';
-import { borrarSesionServidor, suscribirSesionExpirada } from './lib/servidor';
+import {
+  borrarSesionServidor,
+  leerSesionServidor,
+  suscribirSesionExpirada,
+} from './lib/servidor';
 import {
   leerFoliosServidorMapa,
   leerTurnoActualLocal,
@@ -85,7 +89,15 @@ export default function App() {
   const [estado, setEstado] = useState<SnapshotEstadoApp | null>(null);
   const [cargando, setCargando] = useState(true);
   const [errorCarga, setErrorCarga] = useState<string | null>(null);
-  const [usuario, setUsuario] = useState<UsuarioSesion | null>(null);
+  const [usuario, setUsuario] = useState<UsuarioSesion | null>(() => {
+    const sesion = leerSesionServidor();
+    if (!sesion || sesion.usuario.debe_cambiar_pin) return null;
+    return {
+      id: sesion.usuario.id,
+      nombre: sesion.usuario.nombre,
+      rol: sesion.usuario.rol,
+    };
+  });
   const [tabDueno, setTabDueno] = useState<PestanaDueno>('VENDER');
   const [tabVendedor, setTabVendedor] = useState<PestanaVendedor>('VENDER');
   const [temaOscuro, setTemaOscuro] = useState<boolean>(() => {
@@ -136,6 +148,8 @@ export default function App() {
     const unsubHistorial = suscribirAvisoHistorial((msg) => setAvisoHistorial(msg));
     const unsubSesion = suscribirSesionExpirada((msg) => {
       setUsuario(null);
+      setTurnoActual(null);
+      setUltimoCierre(null);
       setAvisoSesion(null);
       setAvisoLoginExterno(msg);
     });
@@ -181,6 +195,8 @@ export default function App() {
   const cerrarSesion = useCallback(() => {
     borrarSesionServidor();
     setAvisoSesion(null);
+    setTurnoActual(null);
+    setUltimoCierre(null);
     setUsuario(null);
   }, []);
 

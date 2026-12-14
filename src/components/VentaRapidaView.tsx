@@ -11,9 +11,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { registrarVentaRapida, type PagoEntrada } from '../db/indexedDb';
 import { calcularStockPorProducto } from '../lib/calculos';
+import { leerTurnoActualLocal } from '../lib/sincronizacion';
 import {
   calcularSubtotalCupCentavos,
   convertirACupCentavos,
@@ -75,8 +76,9 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
   onVentaRegistrada,
 }) => {
   const cajaCerrando = Boolean(cierrePendiente || turnoActual?.estado === 'CERRANDO');
-  const sinTurnoAbierto = turnoActual === null;
+  const sinTurnoAbierto = !turnoActual;
   const bloqueadoPorCaja = cajaCerrando || sinTurnoAbierto;
+  const cobroEnCursoRef = useRef(false);
   const [busqueda, setBusqueda] = useState('');
   const [categoriaActiva, setCategoriaActiva] = useState<string>('Todas');
   const [formaPago, setFormaPago] = useState<FormaPago>('EFECTIVO');
@@ -258,12 +260,12 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
   };
 
   const manejarCobro = async () => {
-    if (lineasCarrito.length === 0 || cobrando) return;
+    if (cobroEnCursoRef.current || cobrando || lineasCarrito.length === 0) return;
     if (bloqueadoPorCaja) {
       setErrorCobro(
         cajaCerrando
           ? 'Tu caja está cerrándose.'
-          : 'Abre tu caja antes de vender.'
+          : 'Abre tu caja para vender.'
       );
       return;
     }
@@ -301,9 +303,20 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
       return;
     }
 
+    cobroEnCursoRef.current = true;
     setCobrando(true);
     setErrorCobro(null);
     try {
+      const turnoVigente = await leerTurnoActualLocal(usuario.id);
+      if (!turnoVigente || turnoVigente.estado === 'CERRANDO') {
+        setErrorCobro(
+          turnoVigente?.estado === 'CERRANDO'
+            ? 'Tu caja está cerrándose.'
+            : 'Abre tu caja para vender.'
+        );
+        return;
+      }
+
       const venta = await registrarVentaRapida({
         lineas: lineasCarrito,
         pagosInput,
@@ -327,6 +340,7 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
     } catch (err) {
       setErrorCobro(err instanceof Error ? err.message : 'No se pudo registrar la venta.');
     } finally {
+      cobroEnCursoRef.current = false;
       setCobrando(false);
     }
   };
@@ -692,7 +706,7 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
 
           <button
             type="button"
-            disabled={lineasCarrito.length === 0}
+            disabled={lineasCarrito.length === 0 || bloqueadoPorCaja}
             onClick={() => setMostrarPagoAvanzado((v) => !v)}
             className={`min-h-[56px] px-3 rounded-2xl border flex flex-col items-center justify-center disabled:opacity-40 active:scale-[0.97] shrink-0 ${
               mostrarPagoAvanzado || modoMixto || efectivoTexto.trim()
@@ -711,16 +725,20 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
 
           <button
             type="button"
-            disabled={lineasCarrito.length === 0 || cobrando || bloqueadoPorCaja}
+            disabled={bloqueadoPorCaja || lineasCarrito.length === 0 || cobrando}
             onClick={() => void manejarCobro()}
-            className="flex-1 min-h-[56px] rounded-2xl bg-emerald-600 px-3 text-white font-extrabold text-base sm:text-lg shadow-sm transition active:scale-[0.98] hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 flex items-center justify-center tabular-nums"
+            className={`flex-1 min-h-[56px] rounded-2xl px-3 font-extrabold text-base sm:text-lg transition flex items-center justify-center tabular-nums ${
+              bloqueadoPorCaja || lineasCarrito.length === 0 || cobrando
+                ? 'bg-slate-300 dark:bg-slate-800 text-slate-600 dark:text-slate-400 cursor-not-allowed'
+                : 'bg-emerald-600 text-white shadow-sm hover:bg-emerald-700 active:scale-[0.98]'
+            }`}
           >
-            {lineasCarrito.length === 0 ? (
-              <span>Toca productos para vender</span>
-            ) : bloqueadoPorCaja ? (
-              <span className="text-sm">
-                {cajaCerrando ? 'Caja cerrándose' : 'Abre caja para cobrar'}
+            {bloqueadoPorCaja ? (
+              <span className="text-sm sm:text-base">
+                {cajaCerrando ? 'Tu caja está cerrándose' : 'Abre tu caja para vender'}
               </span>
+            ) : lineasCarrito.length === 0 ? (
+              <span>Toca productos para vender</span>
             ) : cobrando ? (
               <span>Registrando...</span>
             ) : modoMixto ? (
@@ -729,6 +747,16 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
               <span>Cobrar {formatearMoneda(totalEnMonedaPago, monedaPago)}</span>
             )}
           </button>
+
+          {bloqueadoPorCaja && onIrACaja && (
+            <button
+              type="button"
+              onClick={onIrACaja}
+              className="min-h-[56px] px-3.5 rounded-2xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-extrabold shrink-0 whitespace-nowrap active:scale-[0.98]"
+            >
+              Ir a Caja
+            </button>
+          )}
         </div>
 
         {/* Panel desplegable de Vuelto y Pago Mixto */}
@@ -1035,23 +1063,39 @@ export const VentaRapidaView: React.FC<VentaRapidaViewProps> = ({
               })}
             </div>
 
-            <div className="p-4 border-t border-slate-100 dark:border-slate-800 pb-safe">
+            <div className="p-4 border-t border-slate-100 dark:border-slate-800 pb-safe space-y-2">
               <button
                 type="button"
-                disabled={cobrando || bloqueadoPorCaja}
+                disabled={bloqueadoPorCaja || cobrando || lineasCarrito.length === 0}
                 onClick={() => void manejarCobro()}
-                className="w-full min-h-[56px] rounded-2xl bg-emerald-600 text-white text-base font-extrabold shadow-sm active:scale-[0.98] disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 tabular-nums"
+                className={`w-full min-h-[56px] rounded-2xl text-base font-extrabold tabular-nums ${
+                  bloqueadoPorCaja || cobrando || lineasCarrito.length === 0
+                    ? 'bg-slate-300 dark:bg-slate-800 text-slate-600 dark:text-slate-400 cursor-not-allowed'
+                    : 'bg-emerald-600 text-white shadow-sm active:scale-[0.98] hover:bg-emerald-700'
+                }`}
               >
                 {bloqueadoPorCaja
                   ? cajaCerrando
                     ? 'Tu caja está cerrándose'
-                    : 'Abre tu caja antes de vender'
+                    : 'Abre tu caja para vender'
                   : cobrando
                     ? 'Registrando...'
                     : modoMixto
                       ? `Cobrar mixto · ${formatearMoneda(totalCupCentavos, 'CUP')}`
                       : `Cobrar ${formatearMoneda(totalEnMonedaPago, monedaPago)}`}
               </button>
+              {bloqueadoPorCaja && onIrACaja && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMostrarDetalle(false);
+                    onIrACaja();
+                  }}
+                  className="w-full min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-700 text-sm font-extrabold text-white"
+                >
+                  Ir a Caja
+                </button>
+              )}
             </div>
           </div>
         </div>
