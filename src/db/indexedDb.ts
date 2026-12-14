@@ -689,8 +689,12 @@ export async function guardarProducto(params: {
   };
   usuario: UsuarioSesion;
 }): Promise<Producto> {
-  if (params.usuario.rol !== 'DUENO') {
-    throw new Error('Solo el Dueño puede crear o editar productos.');
+  if (params.usuario.rol === 'VENDEDOR') {
+    throw new Error('Solo el Dueño o el Admin pueden editar productos.');
+  }
+  const esAdmin = params.usuario.rol === 'ADMIN';
+  if (esAdmin && !params.id) {
+    throw new Error('Solo el Dueño puede crear productos.');
   }
 
   const db = await abrirDB();
@@ -708,6 +712,23 @@ export async function guardarProducto(params: {
   const existente = params.id
     ? await reqToPromise<Producto | undefined>(prodStore.get(params.id))
     : undefined;
+
+  if (esAdmin && !existente) {
+    throw new Error('Producto no encontrado.');
+  }
+  // El Admin solo cambia costos y precios: lo demás se queda como estaba (el servidor lo exige).
+  if (esAdmin && existente) {
+    params = {
+      ...params,
+      nombre: existente.nombre,
+      atajo: existente.atajo,
+      categoria: existente.categoria,
+      unidad: existente.unidad,
+      unidades_por_caja: existente.unidades_por_caja,
+      permite_fraccion: existente.permite_fraccion,
+      stock_minimo_milesimas: existente.stock_minimo_milesimas,
+    };
+  }
 
   const unidadesPorCaja = Math.max(1, Math.trunc(params.unidades_por_caja || 1));
   const nuevoCosto = Math.trunc(params.costo_reposicion_centavos);
@@ -889,8 +910,8 @@ export async function registrarMovimientoInventario(params: {
   nota: string;
   usuario: UsuarioSesion;
 }): Promise<void> {
-  if (params.usuario.rol !== 'DUENO') {
-    throw new Error('Solo el Dueño puede registrar movimientos de inventario.');
+  if (params.usuario.rol === 'VENDEDOR') {
+    throw new Error('Solo el Dueño o el Admin pueden registrar movimientos de inventario.');
   }
   const cant = Math.trunc(params.cantidadMilesimas);
   if (cant <= 0) throw new Error('La cantidad debe ser mayor que cero.');
@@ -1004,8 +1025,8 @@ export async function registrarConteoFisico(params: {
   nota: string;
   usuario: UsuarioSesion;
 }): Promise<ConteoFisico> {
-  if (params.usuario.rol !== 'DUENO') {
-    throw new Error('Solo el Dueño puede registrar conteos físicos.');
+  if (params.usuario.rol === 'VENDEDOR') {
+    throw new Error('Solo el Dueño o el Admin pueden registrar conteos físicos.');
   }
   const contado = Math.trunc(params.contadoMilesimas);
   if (contado < 0) throw new Error('Lo contado no puede ser negativo.');
@@ -1480,9 +1501,10 @@ export async function actualizarConfiguracionYTasas(params: {
   forzarManualTodas?: boolean;
   usuario: UsuarioSesion;
 }): Promise<void> {
-  if (params.usuario.rol !== 'DUENO') {
-    throw new Error('Solo el Dueño puede modificar tasas y ajustes.');
+  if (params.usuario.rol === 'VENDEDOR') {
+    throw new Error('Solo el Dueño o el Admin pueden modificar tasas.');
   }
+  const esAdminConfig = params.usuario.rol === 'ADMIN';
 
   const db = await abrirDB();
   const tx = db.transaction([STORES.CONFIGURACION, STORES.HISTORIAL_TASAS], 'readwrite');
@@ -1539,9 +1561,16 @@ export async function actualizarConfiguracionYTasas(params: {
 
   configStore.put({
     ...actual,
-    nombre_mercado: params.nombre_mercado.trim() || actual.nombre_mercado,
-    permitir_venta_sin_stock: params.permitir_venta_sin_stock,
-    dias_alerta_vencimiento: Math.max(1, Math.trunc(params.dias_alerta_vencimiento || 15)),
+    // El Admin solo cambia tasas: nombre, venta sin stock y días de alerta son del Dueño.
+    nombre_mercado: esAdminConfig
+      ? actual.nombre_mercado
+      : params.nombre_mercado.trim() || actual.nombre_mercado,
+    permitir_venta_sin_stock: esAdminConfig
+      ? actual.permitir_venta_sin_stock
+      : params.permitir_venta_sin_stock,
+    dias_alerta_vencimiento: esAdminConfig
+      ? actual.dias_alerta_vencimiento
+      : Math.max(1, Math.trunc(params.dias_alerta_vencimiento || 15)),
     tasas_actuales: {
       CUP: 100,
       USD: Math.trunc(params.tasas.USD),
@@ -1661,8 +1690,8 @@ export async function actualizarConfiguracionPreciosSugeridos(params: {
   redondeo_precio_cup: 1 | 5 | 10 | 50;
   usuario: UsuarioSesion;
 }): Promise<void> {
-  if (params.usuario.rol !== 'DUENO') {
-    throw new Error('Solo el Dueño puede configurar precios sugeridos.');
+  if (params.usuario.rol === 'VENDEDOR') {
+    throw new Error('Solo el Dueño o el Admin pueden configurar precios sugeridos.');
   }
   const imp = Math.trunc(params.impuesto_ventas_bp);
   const mar = Math.trunc(params.margen_deseado_bp);
@@ -1769,8 +1798,8 @@ export async function aprobarPreciosProductos(params: {
   }>;
   usuario: UsuarioSesion;
 }): Promise<number> {
-  if (params.usuario.rol !== 'DUENO') {
-    throw new Error('Solo el Dueño puede aprobar precios.');
+  if (params.usuario.rol === 'VENDEDOR') {
+    throw new Error('Solo el Dueño o el Admin pueden aprobar precios.');
   }
   if (params.aprobaciones.length === 0) return 0;
 

@@ -527,6 +527,8 @@ export default function App() {
   }
 
   const esDueno = usuario.rol === 'DUENO';
+  // Dueño y Admin usan el menú completo; lo que cada uno puede hacer lo limita cada pantalla.
+  const esGestion = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
   const puedeEditarTasas = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
   const partesPendientes: string[] = [];
   if (syncEstado.pendientes > 0) {
@@ -771,7 +773,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  if (esDueno) {
+                  if (esGestion) {
                     setTabDueno('AJUSTES');
                     setEnfocarManualNonce((n) => n + 1);
                   } else {
@@ -846,7 +848,7 @@ export default function App() {
 
       {/* Contenido principal */}
       <main className="flex-1 min-h-0 mx-auto w-full max-w-7xl overflow-hidden">
-        {esDueno ? (
+        {esGestion ? (
           <>
             {tabDueno === 'VENDER' && (
               <VentaRapidaView
@@ -951,7 +953,7 @@ export default function App() {
         aria-label="Navegación principal"
         className="shrink-0 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pb-safe"
       >
-        {esDueno ? (
+        {esGestion ? (
           <div className="mx-auto max-w-2xl grid grid-cols-5 h-15">
             {(
               [

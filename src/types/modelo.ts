@@ -302,7 +302,7 @@ export type OrigenCambioHistorial =
   | 'Aprobación de precio sugerido'
   | 'Automático elTOQUE';
 
-export type RolCambioHistorial = 'Dueño' | 'Vendedor' | 'Sistema';
+export type RolCambioHistorial = 'Dueño' | 'Admin' | 'Vendedor' | 'Sistema';
 
 export interface CambioHistorial {
   id: string;

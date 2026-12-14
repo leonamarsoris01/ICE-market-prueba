@@ -378,7 +378,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
                 Cambio obligatorio de PIN
               </h1>
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                {sesionCambioObligatorio.nombre} ({sesionCambioObligatorio.rol === 'DUENO' ? 'Dueño' : 'Vendedor'}): debes cambiar tu PIN antes de entrar.
+                {sesionCambioObligatorio.nombre} ({sesionCambioObligatorio.rol === 'DUENO' ? 'Dueño' : sesionCambioObligatorio.rol === 'ADMIN' ? 'Admin' : 'Vendedor'}): debes cambiar tu PIN antes de entrar.
               </p>
             </div>
 

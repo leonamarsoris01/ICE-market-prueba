@@ -87,7 +87,7 @@ export function calcularVariacionPctDecimas(anterior: number, nuevo: number): nu
 
 export function rolDesdeUsuario(usuario?: UsuarioSesion | null): RolCambioHistorial {
   if (!usuario) return 'Sistema';
-  return usuario.rol === 'DUENO' ? 'Dueño' : 'Vendedor';
+  return usuario.rol === 'DUENO' ? 'Dueño' : usuario.rol === 'ADMIN' ? 'Admin' : 'Vendedor';
 }
 
 export interface EntradaCambioHistorial {

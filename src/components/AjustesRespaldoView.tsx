@@ -683,7 +683,8 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         </div>
       )}
 
-      {/* Respaldo y CSV */}
+      {/* Respaldo y CSV (solo Dueño) */}
+      {usuario.rol === 'DUENO' && (
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
         <div className="flex items-start justify-between gap-2">
           <div>
@@ -752,6 +753,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </button>
         </div>
       </section>
+      )}
 
       {/* Primera subida al servidor (solo Dueño) */}
       {usuario.rol === 'DUENO' && (
@@ -1064,6 +1066,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </button>
         </div>
 
+        {usuario.rol === 'DUENO' && (
         <div className="grid grid-cols-3 gap-2">
           <div className="col-span-2 min-w-0">
             <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -1089,6 +1092,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
             />
           </div>
         </div>
+        )}
 
         <div className="space-y-1.5">
           <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
@@ -1134,6 +1138,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           </div>
         </div>
 
+        {usuario.rol === 'DUENO' && (
         <label className="flex items-center gap-2.5 min-h-[40px] text-sm text-slate-700 dark:text-slate-300">
           <input
             type="checkbox"
@@ -1143,13 +1148,14 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
           />
           <span>Permitir venta rápida aunque el stock llegue a cero</span>
         </label>
+        )}
 
         <button
           type="submit"
           disabled={procesando}
           className="w-full min-h-[48px] rounded-xl bg-slate-900 dark:bg-slate-800 border border-slate-700 text-sm font-bold text-white"
         >
-          Guardar tasas manuales y ajustes
+          {usuario.rol === 'DUENO' ? 'Guardar tasas manuales y ajustes' : 'Guardar tasas manuales'}
         </button>
 
         {historialTasas.length > 0 && (
@@ -1393,7 +1399,7 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
                     <p className="text-sm font-bold text-slate-900 dark:text-white break-words">
                       {u.nombre}{' '}
                       <span className="text-xs font-semibold text-slate-500">
-                        · {u.rol === 'DUENO' ? 'Dueño' : 'Vendedor'}
+                        · {u.rol === 'DUENO' ? 'Dueño' : u.rol === 'ADMIN' ? 'Admin' : 'Vendedor'}
                       </span>
                     </p>
                     <p className="text-xs text-slate-500">{u.activo ? 'Activo' : 'Desactivado'}</p>

@@ -559,7 +559,7 @@ export const HistorialVentasView: React.FC<HistorialVentasViewProps> = ({
                           {v.anulacion.hora}
                         </p>
                       </div>
-                    ) : (
+                    ) : usuario.rol === 'DUENO' ? (
                       <button
                         type="button"
                         onClick={() => {
@@ -571,7 +571,7 @@ export const HistorialVentasView: React.FC<HistorialVentasViewProps> = ({
                       >
                         Anular venta y devolver stock
                       </button>
-                    )}
+                    ) : null}
                   </div>
                 )}
               </div>

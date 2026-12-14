@@ -70,6 +70,8 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
 
   // Modal Producto
   const [editandoProd, setEditandoProd] = useState<Producto | 'NUEVO' | null>(null);
+  // El Admin solo cambia costos y precios; crear, renombrar, desactivar y anular es del Dueño.
+  const esAdmin = usuario.rol === 'ADMIN';
   const [nombre, setNombre] = useState('');
   const [atajo, setAtajo] = useState('');
   const [categoria, setCategoria] = useState('General');
@@ -402,7 +404,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
             ))}
           </div>
 
-          {subTab === 'PRODUCTOS' && (
+          {subTab === 'PRODUCTOS' && !esAdmin && (
             <button
               type="button"
               onClick={abrirNuevoProducto}
@@ -565,6 +567,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                     <Edit3 className="h-4 w-4" />
                     <span>Editar</span>
                   </button>
+                  {!esAdmin && (
                   <button
                     type="button"
                     onClick={() =>
@@ -578,6 +581,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   >
                     {p.activo ? 'Desact.' : 'Activar'}
                   </button>
+                  )}
                 </div>
               </div>
             );
@@ -635,7 +639,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                     Anulado por {m.anulacion.usuario_nombre}: {m.anulacion.motivo}
                   </p>
                 ) : (
-                  esManual && (
+                  esManual && !esAdmin && (
                     <button
                       type="button"
                       onClick={() => {
@@ -912,6 +916,12 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               </button>
             </div>
 
+            {esAdmin && (
+              <p className="rounded-xl bg-slate-100 dark:bg-slate-800 px-3 py-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                Como Admin puedes cambiar precio, costo y gastos por unidad. El resto lo cambia el Dueño.
+              </p>
+            )}
+
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2">
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -921,6 +931,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   type="text"
                   required
                   value={nombre}
+                  disabled={esAdmin}
                   onChange={(e) => setNombre(e.target.value)}
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
                 />
@@ -933,6 +944,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   type="text"
                   maxLength={6}
                   value={atajo}
+                  disabled={esAdmin}
                   onChange={(e) => setAtajo(e.target.value)}
                   placeholder="ARZ"
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm uppercase text-slate-900 dark:text-white"
@@ -948,6 +960,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 <input
                   type="text"
                   value={categoria}
+                  disabled={esAdmin}
                   onChange={(e) => setCategoria(e.target.value)}
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
                 />
@@ -958,6 +971,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                 </label>
                 <select
                   value={unidad}
+                  disabled={esAdmin}
                   onChange={(e) => {
                     const u = e.target.value as UnidadMedida;
                     setUnidad(u);
@@ -980,6 +994,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   type="number"
                   min={1}
                   value={unidadesPorCaja}
+                  disabled={esAdmin}
                   onChange={(e) => setUnidadesPorCaja(e.target.value)}
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
                 />
@@ -990,6 +1005,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
               <input
                 type="checkbox"
                 checked={permiteFraccion}
+                disabled={esAdmin}
                 onChange={(e) => setPermiteFraccion(e.target.checked)}
                 className="h-5 w-5 rounded accent-emerald-600"
               />
@@ -1075,6 +1091,7 @@ export const InventarioView: React.FC<InventarioViewProps> = ({
                   type="text"
                   inputMode="decimal"
                   value={stockMinTexto}
+                  disabled={esAdmin}
                   onChange={(e) => setStockMinTexto(e.target.value)}
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-bold tabular-nums text-slate-900 dark:text-white"
                 />
