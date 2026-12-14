@@ -237,6 +237,13 @@ export function SueldosView({ usuario }: SueldosViewProps) {
               . Lo cerrado queda congelado aunque después se anule una venta.
             </p>
           )}
+          {cierre?.estado === 'CERRADA' && cierre.reabrible_hasta && (
+            <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              {Date.parse(cierre.reabrible_hasta) > Date.now()
+                ? `Plazo para revisar y reabrir (solo el Dueño): hasta el ${new Date(cierre.reabrible_hasta).toLocaleString('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}.`
+                : 'Pasó el plazo de 48 h para reabrir. Solo queda aprobarla.'}
+            </p>
+          )}
 
           <div className="grid gap-2">
             {!cierre && datos?.termino && (
@@ -257,8 +264,9 @@ export function SueldosView({ usuario }: SueldosViewProps) {
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
+                  disabled={!!cierre.reabrible_hasta && Date.parse(cierre.reabrible_hasta) <= Date.now()}
                   onClick={() => setConfirmar('reabrir')}
-                  className="min-h-[48px] rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
+                  className="min-h-[48px] rounded-xl disabled:opacity-40 border border-slate-300 dark:border-slate-700 text-sm font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5"
                 >
                   <Unlock className="h-4 w-4" /> Reabrir
                 </button>

@@ -46,6 +46,8 @@ export interface CierreSemana {
   datos: CalculoSemana;
   cerrado_por_nombre: string;
   cerrado_en: string;
+  /** Hasta cuándo el Dueño puede reabrirla (48 h desde el cierre); null si ya está aprobada. */
+  reabrible_hasta?: string | null;
   aprobado_por_nombre: string | null;
   aprobado_en: string | null;
 }
