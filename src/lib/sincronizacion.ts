@@ -1304,6 +1304,25 @@ async function enviarDocumentoAlServidor(params: {
     }
 
     if (!resp.ok) {
+      const errBody = (await resp.json().catch(() => null)) as {
+        error?: unknown;
+        mensaje?: unknown;
+        message?: unknown;
+      } | null;
+      const motivo =
+        errBody && typeof errBody.error === 'string'
+          ? errBody.error
+          : errBody && typeof errBody.mensaje === 'string'
+            ? errBody.mensaje
+            : errBody && typeof errBody.message === 'string'
+              ? errBody.message
+              : '';
+      if (resp.status >= 400 && resp.status < 500) {
+        emitirAvisoSync({
+          tipo: 'error',
+          texto: `El servidor rechazó ${tipo === 'config' ? 'la configuración' : 'un cambio'} (código ${resp.status})${motivo ? `: ${motivo}` : ''}`,
+        });
+      }
       return { estado: 'ERROR_RED' };
     }
 
