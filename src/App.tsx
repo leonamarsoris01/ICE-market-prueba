@@ -48,7 +48,6 @@ import {
 } from './lib/eltoque';
 import {
   borrarSesionServidor,
-  leerSesionServidor,
   suscribirSesionExpirada,
 } from './lib/servidor';
 import {
@@ -72,6 +71,7 @@ import type {
 } from './types/modelo';
 
 const INTERVALO_SYNC_MS = 2 * 60 * 1000;
+const INACTIVIDAD_BLOQUEO_MS = 10 * 60 * 1000;
 
 function formatearHoraSync(iso: string): string {
   const ms = Date.parse(iso);
@@ -89,15 +89,8 @@ export default function App() {
   const [estado, setEstado] = useState<SnapshotEstadoApp | null>(null);
   const [cargando, setCargando] = useState(true);
   const [errorCarga, setErrorCarga] = useState<string | null>(null);
-  const [usuario, setUsuario] = useState<UsuarioSesion | null>(() => {
-    const sesion = leerSesionServidor();
-    if (!sesion || sesion.usuario.debe_cambiar_pin) return null;
-    return {
-      id: sesion.usuario.id,
-      nombre: sesion.usuario.nombre,
-      rol: sesion.usuario.rol,
-    };
-  });
+  const [usuario, setUsuario] = useState<UsuarioSesion | null>(null);
+  const [bloqueado, setBloqueado] = useState(false);
   const [tabDueno, setTabDueno] = useState<PestanaDueno>('VENDER');
   const [tabVendedor, setTabVendedor] = useState<PestanaVendedor>('VENDER');
   const [temaOscuro, setTemaOscuro] = useState<boolean>(() => {
@@ -140,6 +133,8 @@ export default function App() {
   usuarioRef.current = usuario;
   const actualizandoRef = useRef(false);
   const autoInicioHechoRef = useRef(false);
+  const ultimaActividadMsRef = useRef<number>(Date.now());
+  const ocultadoEnMsRef = useRef<number | null>(null);
 
   const isOnline = useOnlineStatus();
 
@@ -147,6 +142,7 @@ export default function App() {
     limpiarTokenEltoqueLegacy();
     const unsubHistorial = suscribirAvisoHistorial((msg) => setAvisoHistorial(msg));
     const unsubSesion = suscribirSesionExpirada((msg) => {
+      setBloqueado(false);
       setUsuario(null);
       setTurnoActual(null);
       setUltimoCierre(null);
@@ -194,6 +190,7 @@ export default function App() {
 
   const cerrarSesion = useCallback(() => {
     borrarSesionServidor();
+    setBloqueado(false);
     setAvisoSesion(null);
     setTurnoActual(null);
     setUltimoCierre(null);
@@ -302,9 +299,77 @@ export default function App() {
     }
   }, [cargando, estado, usuario, ejecutarActualizacionTasas]);
 
+  // Bloqueo por 10 min de inactividad en primer plano o >10 min en segundo plano (sin perder carrito ni turno)
+  useEffect(() => {
+    if (!usuario || bloqueado) return;
+
+    ultimaActividadMsRef.current = Date.now();
+    ocultadoEnMsRef.current =
+      document.visibilityState === 'hidden' ? Date.now() : null;
+
+    const registrarInteraccion = () => {
+      if (document.visibilityState === 'hidden') return;
+      ultimaActividadMsRef.current = Date.now();
+    };
+
+    const verificarBloqueo = () => {
+      const ahora = Date.now();
+      const enSegundoPlanoMs =
+        ocultadoEnMsRef.current !== null ? ahora - ocultadoEnMsRef.current : 0;
+      const sinInteraccionMs = ahora - ultimaActividadMsRef.current;
+      if (
+        enSegundoPlanoMs >= INACTIVIDAD_BLOQUEO_MS ||
+        sinInteraccionMs >= INACTIVIDAD_BLOQUEO_MS
+      ) {
+        setBloqueado(true);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        ocultadoEnMsRef.current = ocultadoEnMsRef.current ?? Date.now();
+      } else {
+        verificarBloqueo();
+        ocultadoEnMsRef.current = null;
+      }
+    };
+
+    const onRegreso = () => {
+      if (document.visibilityState === 'visible') {
+        verificarBloqueo();
+        ocultadoEnMsRef.current = null;
+      }
+    };
+
+    window.addEventListener('pointerdown', registrarInteraccion, { passive: true });
+    window.addEventListener('keydown', registrarInteraccion, { passive: true });
+    window.addEventListener('touchstart', registrarInteraccion, { passive: true });
+    window.addEventListener('scroll', registrarInteraccion, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pageshow', onRegreso);
+    window.addEventListener('focus', onRegreso);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        verificarBloqueo();
+      }
+    }, 5_000);
+
+    return () => {
+      window.removeEventListener('pointerdown', registrarInteraccion);
+      window.removeEventListener('keydown', registrarInteraccion);
+      window.removeEventListener('touchstart', registrarInteraccion);
+      window.removeEventListener('scroll', registrarInteraccion, true);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pageshow', onRegreso);
+      window.removeEventListener('focus', onRegreso);
+      window.clearInterval(intervalId);
+    };
+  }, [usuario, bloqueado]);
+
   // Sincronización con servidor: al entrar, al volver a primer plano, al recuperar conexión y cada 2 minutos
   useEffect(() => {
-    if (!usuario || cargando) return;
+    if (!usuario || cargando || bloqueado) return;
 
     const dispararSync = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -331,7 +396,7 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.clearInterval(intervalId);
     };
-  }, [usuario, cargando]);
+  }, [usuario, cargando, bloqueado]);
 
   const alertaTasaVieja = useMemo(() => {
     if (!estado) return false;
@@ -408,6 +473,9 @@ export default function App() {
         avisoExterno={avisoLoginExterno}
         onLimpiarAvisoExterno={() => setAvisoLoginExterno(null)}
         onAuthenticated={(sesion, opciones) => {
+          ultimaActividadMsRef.current = Date.now();
+          ocultadoEnMsRef.current = null;
+          setBloqueado(false);
           setUsuario(sesion);
           setAvisoLoginExterno(null);
           setAvisoSesion(opciones?.aviso ?? null);
@@ -460,7 +528,39 @@ export default function App() {
           : 'Sincronizado';
 
   return (
-    <div className="h-dvh flex flex-col bg-[#F4F6F8] dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+    <>
+      {bloqueado && (
+        <PinLockScreen
+          nombreMercado={estado.configuracion.nombre_mercado}
+          temaOscuro={temaOscuro}
+          onToggleTema={() => setTemaOscuro((v) => !v)}
+          usuarioBloqueado={usuario}
+          avisoExterno={avisoLoginExterno}
+          onLimpiarAvisoExterno={() => setAvisoLoginExterno(null)}
+          onAuthenticated={(sesion, opciones) => {
+            ultimaActividadMsRef.current = Date.now();
+            ocultadoEnMsRef.current = null;
+            setBloqueado(false);
+            setAvisoLoginExterno(null);
+            if (sesion.id !== usuario.id) {
+              setUsuario(sesion);
+              setAvisoSesion(opciones?.aviso ?? null);
+              setTabDueno('VENDER');
+              setTabVendedor('VENDER');
+            } else if (opciones?.aviso) {
+              setAvisoSesion(opciones.aviso);
+            }
+          }}
+        />
+      )}
+      <div
+        aria-hidden={bloqueado}
+        className={
+          bloqueado
+            ? 'hidden'
+            : 'h-dvh flex flex-col bg-[#F4F6F8] dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden'
+        }
+      >
       {/* Barra superior compacta */}
       <header className="shrink-0 min-h-13 py-1 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 flex items-center justify-between gap-2">
         <div className="min-w-0 flex flex-col justify-center">
@@ -861,6 +961,7 @@ export default function App() {
           </div>
         </div>
       )}
-    </div>
+      </div>
+    </>
   );
 }

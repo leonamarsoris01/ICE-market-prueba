@@ -6,7 +6,9 @@ import {
   cambiarPinServidor,
   guardarUltimoNombreUsuario,
   guardarVerificadorOffline,
+  leerSesionServidor,
   leerUltimoNombreUsuario,
+  leerVerificadorOffline,
   login,
   verificarAccesoOffline,
 } from '../lib/servidor';
@@ -18,6 +20,7 @@ interface PinLockScreenProps {
   temaOscuro: boolean;
   onToggleTema: () => void;
   onAuthenticated: (sesion: UsuarioSesion, opciones?: { aviso?: string }) => void;
+  usuarioBloqueado?: UsuarioSesion | null;
   avisoExterno?: string | null;
   onLimpiarAvisoExterno?: () => void;
 }
@@ -77,10 +80,25 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   temaOscuro,
   onToggleTema,
   onAuthenticated,
+  usuarioBloqueado,
   avisoExterno,
   onLimpiarAvisoExterno,
 }) => {
-  const [nombreUsuario, setNombreUsuario] = useState<string>(() => leerUltimoNombreUsuario());
+  const sesionGuardadaInicial = leerSesionServidor();
+  const usuarioRecordado: UsuarioSesion | null =
+    usuarioBloqueado ??
+    (sesionGuardadaInicial && !sesionGuardadaInicial.usuario.debe_cambiar_pin
+      ? {
+          id: sesionGuardadaInicial.usuario.id,
+          nombre: sesionGuardadaInicial.usuario.nombre,
+          rol: sesionGuardadaInicial.usuario.rol,
+        }
+      : null);
+
+  const [editandoUsuario, setEditandoUsuario] = useState<boolean>(() => !usuarioRecordado);
+  const [nombreUsuario, setNombreUsuario] = useState<string>(
+    () => usuarioRecordado?.nombre ?? leerUltimoNombreUsuario()
+  );
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [verificando, setVerificando] = useState(false);
@@ -188,6 +206,46 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
     setError(null);
 
     try {
+      const sesionGuardada = leerSesionServidor();
+      const sesionReutilizable: UsuarioSesion | null =
+        usuarioBloqueado ??
+        (sesionGuardada && !sesionGuardada.usuario.debe_cambiar_pin
+          ? {
+              id: sesionGuardada.usuario.id,
+              nombre: sesionGuardada.usuario.nombre,
+              rol: sesionGuardada.usuario.rol,
+            }
+          : null);
+
+      const coincideConRecordado =
+        Boolean(sesionReutilizable) &&
+        nombreLimpio.toLowerCase() === sesionReutilizable!.nombre.trim().toLowerCase();
+      const verificadorLocal = leerVerificadorOffline();
+      const tieneVerificadorLocal =
+        Boolean(verificadorLocal) &&
+        verificadorLocal!.nombre.trim().toLowerCase() === nombreLimpio.toLowerCase();
+
+      if (coincideConRecordado && tieneVerificadorLocal) {
+        const resLocal = await verificarAccesoOffline(nombreLimpio, pin);
+        if (resLocal.estado === 'OK') {
+          limpiarBloqueoLocal();
+          guardarUltimoNombreUsuario(sesionReutilizable!.nombre);
+          onAuthenticated(
+            sesionReutilizable!,
+            sesionGuardada && !sesionGuardada.usuario.debe_cambiar_pin
+              ? undefined
+              : usuarioBloqueado
+                ? undefined
+                : { aviso: 'Sin conexión: entraste con tu última sesión' }
+          );
+          return;
+        }
+        if (resLocal.estado === 'INCORRECTO') {
+          registrarFalloLocal();
+          return;
+        }
+      }
+
       const tieneInternet = typeof navigator === 'undefined' ? isOnline : navigator.onLine;
       if (tieneInternet) {
         const res = await login(nombreLimpio, pin);
@@ -446,7 +504,9 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
             {nombreMercado}
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Ingresa tu usuario y PIN (6 a 8 dígitos)
+            {usuarioRecordado && !editandoUsuario
+              ? 'Ingresa tu PIN (6 a 8 dígitos)'
+              : 'Ingresa tu usuario y PIN (6 a 8 dígitos)'}
           </p>
         </div>
 
@@ -459,39 +519,80 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
           </div>
         )}
 
-        {/* Campo Usuario */}
-        <div className="mt-4">
-          <label
-            htmlFor="login-usuario"
-            className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-          >
-            Usuario
-          </label>
-          <div className="relative">
-            <User className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-            <input
-              id="login-usuario"
-              type="text"
-              autoComplete="username"
-              autoCapitalize="none"
-              autoCorrect="off"
+        {/* Usuario recordado o campo editable */}
+        {usuarioRecordado && !editandoUsuario ? (
+          <div className="mt-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <User className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                {usuarioRecordado.nombre}
+              </span>
+            </div>
+            <button
+              type="button"
               disabled={verificando || estaBloqueado}
-              value={nombreUsuario}
-              onChange={(e) => {
-                setNombreUsuario(e.target.value);
+              onClick={() => {
+                setEditandoUsuario(true);
+                setNombreUsuario('');
+                setPin('');
                 setError(null);
               }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && pin.length >= 6) {
-                  e.preventDefault();
-                  void intentarAcceso();
-                }
-              }}
-              placeholder="Nombre de usuario"
-              className="w-full min-h-[48px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 text-base font-semibold text-slate-900 dark:text-white disabled:opacity-50"
-            />
+              className="text-xs font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 shrink-0 disabled:opacity-40"
+            >
+              Cambiar usuario
+            </button>
           </div>
-        </div>
+        ) : (
+          <div className="mt-4">
+            <div className="flex items-center justify-between mb-1">
+              <label
+                htmlFor="login-usuario"
+                className="block text-xs font-bold text-slate-700 dark:text-slate-300"
+              >
+                Usuario
+              </label>
+              {usuarioRecordado && (
+                <button
+                  type="button"
+                  disabled={verificando || estaBloqueado}
+                  onClick={() => {
+                    setEditandoUsuario(false);
+                    setNombreUsuario(usuarioRecordado.nombre);
+                    setPin('');
+                    setError(null);
+                  }}
+                  className="text-xs font-bold text-emerald-700 dark:text-emerald-400"
+                >
+                  Usar {usuarioRecordado.nombre}
+                </button>
+              )}
+            </div>
+            <div className="relative">
+              <User className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <input
+                id="login-usuario"
+                type="text"
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                disabled={verificando || estaBloqueado}
+                value={nombreUsuario}
+                onChange={(e) => {
+                  setNombreUsuario(e.target.value);
+                  setError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && pin.length >= 6) {
+                    e.preventDefault();
+                    void intentarAcceso();
+                  }
+                }}
+                placeholder="Nombre de usuario"
+                className="w-full min-h-[48px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 text-base font-semibold text-slate-900 dark:text-white disabled:opacity-50"
+              />
+            </div>
+          </div>
+        )}
 
         {/* Indicador de dígitos (6 a 8 dígitos) */}
         <div className="mt-5 flex justify-center gap-2.5" aria-label="PIN ingresado">
