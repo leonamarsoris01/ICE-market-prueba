@@ -32,6 +32,7 @@ import {
 import { CajasNegocioView } from './CajasNegocioView';
 import { GastosView } from './GastosView';
 import { SueldosView } from './SueldosView';
+import { CajaGeneralView } from './CajaGeneralView';
 
 interface CajaViewProps {
   usuario: UsuarioSesion;
@@ -88,7 +89,7 @@ export const CajaView: React.FC<CajaViewProps> = ({
 }) => {
   const puedeVerResumenCierre = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
   const puedeVerCajasNegocio = usuario.rol === 'DUENO' || usuario.rol === 'ADMIN';
-  const [subTab, setSubTab] = useState<'MI_CAJA' | 'CAJAS_NEGOCIO' | 'GASTOS' | 'SUELDOS'>('MI_CAJA');
+  const [subTab, setSubTab] = useState<'MI_CAJA' | 'CAJAS_NEGOCIO' | 'GASTOS' | 'SUELDOS' | 'GENERAL'>('MI_CAJA');
   const tiposPermitidos = useMemo(
     () => tiposMovimientoPermitidosParaRol(usuario.rol),
     [usuario.rol]
@@ -308,7 +309,7 @@ export const CajaView: React.FC<CajaViewProps> = ({
         <div
           role="tablist"
           aria-label="Secciones de caja"
-          className="grid grid-cols-4 gap-1 rounded-2xl bg-slate-200/75 dark:bg-slate-800/80 p-1"
+          className={`grid ${usuario.rol === 'DUENO' ? 'grid-cols-5' : 'grid-cols-4'} gap-1 rounded-2xl bg-slate-200/75 dark:bg-slate-800/80 p-1`}
         >
           <button
             type="button"
@@ -362,6 +363,21 @@ export const CajaView: React.FC<CajaViewProps> = ({
           >
             Sueldos
           </button>
+          {usuario.rol === 'DUENO' && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'GENERAL'}
+              onClick={() => setSubTab('GENERAL')}
+              className={`min-h-[40px] rounded-xl text-xs font-extrabold transition ${
+                subTab === 'GENERAL'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              General
+            </button>
+          )}
         </div>
       )}
 
@@ -371,6 +387,8 @@ export const CajaView: React.FC<CajaViewProps> = ({
         <GastosView usuario={usuario} />
       ) : puedeVerCajasNegocio && subTab === 'SUELDOS' ? (
         <SueldosView usuario={usuario} />
+      ) : usuario.rol === 'DUENO' && subTab === 'GENERAL' ? (
+        <CajaGeneralView />
       ) : (
         <>
       {avisoError && (
