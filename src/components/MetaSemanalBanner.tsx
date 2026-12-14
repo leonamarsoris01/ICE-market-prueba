@@ -109,10 +109,14 @@ export function MetaSemanalBanner({ usuarioId, refrescarClave }: MetaSemanalBann
     guardarFlag(claveLogro);
     setCelebrando(true);
     temporizador.current = window.setTimeout(() => setCelebrando(false), 6000);
-    return () => {
-      if (temporizador.current) window.clearTimeout(temporizador.current);
-    };
   }, [lograda, claveLogro]);
+
+  useEffect(
+    () => () => {
+      if (temporizador.current) window.clearTimeout(temporizador.current);
+    },
+    []
+  );
 
   if (!configurado) return null;
 
@@ -125,9 +129,21 @@ export function MetaSemanalBanner({ usuarioId, refrescarClave }: MetaSemanalBann
         <div className="mx-auto max-w-2xl">
           <div className="flex items-center justify-between gap-2 mb-1">
             <p className="flex items-center gap-1.5 text-xs font-extrabold text-slate-800 dark:text-slate-100">
-              <Trophy
-                className={`h-4 w-4 ${lograda ? 'text-yellow-500 meta-pulso rounded-full' : 'text-slate-400 dark:text-slate-500'}`}
-              />
+              <button
+                type="button"
+                disabled={!lograda}
+                aria-label="Ver el logro otra vez"
+                onClick={() => {
+                  setCelebrando(true);
+                  if (temporizador.current) window.clearTimeout(temporizador.current);
+                  temporizador.current = window.setTimeout(() => setCelebrando(false), 6000);
+                }}
+                className="inline-flex"
+              >
+                <Trophy
+                  className={`h-4 w-4 ${lograda ? 'text-yellow-500 meta-pulso rounded-full' : 'text-slate-400 dark:text-slate-500'}`}
+                />
+              </button>
               Meta de la semana · <span className={lograda ? 'text-yellow-600 dark:text-yellow-400' : 'text-emerald-700 dark:text-emerald-400'}>{frase(pctReal)}</span>
             </p>
             <span className="text-xs font-black tabular-nums text-slate-900 dark:text-white">{pctReal}%</span>
