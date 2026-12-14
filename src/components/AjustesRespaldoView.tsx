@@ -76,6 +76,7 @@ import {
   type VentaItem,
 } from '../types/modelo';
 import { HistorialCambiosSection } from './HistorialCambiosSection';
+import { UsuariosServidorSection } from './UsuariosServidorSection';
 
 interface AjustesRespaldoViewProps {
   configuracion: Configuracion;
@@ -1377,134 +1378,8 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         </div>
       </section>
 
-      {/* Usuarios y PINs (solo Dueño, legado local) */}
-      {usuario.rol === 'DUENO' && (
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-5 w-5 text-slate-700 dark:text-slate-300" />
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Usuarios y control por PIN
-            </h2>
-          </div>
-
-          <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/50 px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
-            Los usuarios ahora se crean en la consola del servidor
-          </div>
-
-          <div className="divide-y divide-slate-100 dark:divide-slate-800">
-            {usuarios.map((u) => (
-              <div key={u.id} className="py-2.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-slate-900 dark:text-white break-words">
-                      {u.nombre}{' '}
-                      <span className="text-xs font-semibold text-slate-500">
-                        · {u.rol === 'DUENO' ? 'Dueño' : u.rol === 'ADMIN' ? 'Admin' : 'Vendedor'}
-                      </span>
-                    </p>
-                    <p className="text-xs text-slate-500">{u.activo ? 'Activo' : 'Desactivado'}</p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPinEditId(pinEditId === u.id ? null : u.id);
-                        setPinEditValor('');
-                      }}
-                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap"
-                    >
-                      Cambiar PIN
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void cambiarPinOEstadoUsuario({
-                          usuarioId: u.id,
-                          activo: !u.activo,
-                          autor: usuario,
-                        })
-                          .then(onRefrescar)
-                          .catch(mostrarErr)
-                      }
-                      className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
-                    >
-                      {u.activo ? 'Desactivar' : 'Activar'}
-                    </button>
-                  </div>
-                </div>
-
-                {pinEditId === u.id && (
-                  <div className="flex gap-2">
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={pinEditValor}
-                      onChange={(e) => setPinEditValor(e.target.value)}
-                      placeholder="Nuevo PIN (4-6 dígitos)"
-                      className="flex-1 min-w-0 min-h-[42px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm tabular-nums text-slate-900 dark:text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void enviarCambioPin(u.id)}
-                      className="min-h-[42px] px-4 rounded-xl bg-emerald-600 text-xs font-bold text-white shrink-0 whitespace-nowrap"
-                    >
-                      Guardar PIN
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-
-          <form
-            onSubmit={enviarNuevoUsuario}
-            className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5"
-          >
-            <p className="text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-              <UserPlus className="h-4 w-4" />
-              <span>Agregar usuario</span>
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                required
-                value={nuevoNombre}
-                onChange={(e) => setNuevoNombre(e.target.value)}
-                placeholder="Nombre (ej. María)"
-                className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white"
-              />
-              <select
-                value={nuevoRol}
-                onChange={(e) => setNuevoRol(e.target.value as RolUsuario)}
-                className="w-full min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-semibold text-slate-900 dark:text-white"
-              >
-                <option value="VENDEDOR">Vendedor</option>
-                <option value="DUENO">Dueño</option>
-              </select>
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                required
-                inputMode="numeric"
-                maxLength={6}
-                value={nuevoPin}
-                onChange={(e) => setNuevoPin(e.target.value)}
-                placeholder="PIN (4 a 6 dígitos)"
-                className="flex-1 min-w-0 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm tabular-nums text-slate-900 dark:text-white"
-              />
-              <button
-                type="submit"
-                disabled={procesando}
-                className="min-h-[44px] px-4 rounded-xl bg-slate-900 dark:bg-emerald-600 text-xs font-bold text-white shrink-0 whitespace-nowrap"
-              >
-                Crear
-              </button>
-            </div>
-          </form>
-        </section>
-      )}
+      {/* Usuarios y PINs (solo Dueño): cuentas reales del servidor */}
+      {usuario.rol === 'DUENO' && <UsuariosServidorSection />}
 
       {/* Historial de cambios (solo Dueño) */}
       {usuario.rol === 'DUENO' && (
