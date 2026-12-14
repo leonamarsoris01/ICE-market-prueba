@@ -1,6 +1,7 @@
 import { Ban, ChevronLeft, ChevronRight, Plus, Repeat, RefreshCw, X } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { formatearMoneda, parsearTextoACentavos } from '../lib/dinero';
+import { convertirDesdeCupCentavos, formatearMoneda, parsearTextoACentavos } from '../lib/dinero';
+import type { Moneda, TasasSnapshot } from '../types/modelo';
 import {
   CATEGORIAS_GASTO,
   ETIQUETA_FRECUENCIA,
@@ -29,6 +30,7 @@ interface GastoData {
   categoria: string;
   descripcion: string;
   monto_cup_centavos: number;
+  pago?: { moneda: Moneda; via: 'EFECTIVO' | 'TRANSFERENCIA'; importe_centavos: number; fecha?: string };
   registrado_por_nombre?: string;
   registrado_en?: string;
   anulado?: boolean;
@@ -46,6 +48,8 @@ interface PlantillaData {
   desde: string;
   hasta: string | null;
   activo: boolean;
+  pago_moneda?: Moneda;
+  pago_via?: 'EFECTIVO' | 'TRANSFERENCIA';
   registrado_por_nombre?: string;
 }
 
@@ -56,6 +60,20 @@ interface DocServidor<T> {
 }
 
 type Repeticion = 'UNA_VEZ' | FrecuenciaGasto;
+
+/** Con qué se pagó: sale de la caja general. 'NINGUNO' = solo se registra, sin descontar dinero. */
+const OPCIONES_PAGO: Array<{ valor: string; texto: string }> = [
+  { valor: 'CUP|EFECTIVO', texto: 'CUP en efectivo' },
+  { valor: 'CUP|TRANSFERENCIA', texto: 'CUP por transferencia' },
+  { valor: 'USD|EFECTIVO', texto: 'USD en efectivo' },
+  { valor: 'USD|TRANSFERENCIA', texto: 'USD por transferencia' },
+  { valor: 'EUR|EFECTIVO', texto: 'EUR en efectivo' },
+  { valor: 'EUR|TRANSFERENCIA', texto: 'EUR por transferencia' },
+  { valor: 'MLC|EFECTIVO', texto: 'MLC en efectivo' },
+  { valor: 'MLC|TRANSFERENCIA', texto: 'MLC por transferencia' },
+  { valor: 'NINGUNO', texto: 'No descontar de la caja general' },
+];
+const ETIQ_VIA_PAGO = { EFECTIVO: 'efectivo', TRANSFERENCIA: 'transferencia' } as const;
 
 const MAX_GENERADOS_POR_VEZ = 60;
 
@@ -74,6 +92,20 @@ function mensajeDeError(cuerpo: unknown, porDefecto: string): string {
   return porDefecto;
 }
 
+/** El pago de un gasto que genera una plantilla: se convierte a la moneda elegida con la tasa de hoy. */
+function pagoDePlantilla(
+  p: PlantillaData,
+  inicio: string,
+  hoy: string,
+  tasas: TasasSnapshot | null
+): { pago?: NonNullable<GastoData['pago']> } {
+  if (!p.pago_moneda || !p.pago_via) return {};
+  const importe =
+    p.pago_moneda === 'CUP' ? p.monto_cup_centavos : tasas ? convertirDesdeCupCentavos(p.monto_cup_centavos, p.pago_moneda, tasas) : 0;
+  if (importe <= 0) return {};
+  return { pago: { moneda: p.pago_moneda, via: p.pago_via, importe_centavos: importe, ...(inicio <= hoy ? { fecha: inicio } : {}) } };
+}
+
 export function GastosView({ usuario }: GastosViewProps) {
   const esDueno = usuario.rol === 'DUENO';
   const [gastos, setGastos] = useState<Array<DocServidor<GastoData>>>([]);
@@ -88,6 +120,11 @@ export function GastosView({ usuario }: GastosViewProps) {
   const [descripcion, setDescripcion] = useState('');
   const [montoTexto, setMontoTexto] = useState('');
   const [repeticion, setRepeticion] = useState<Repeticion>('UNA_VEZ');
+  const [opcionPago, setOpcionPago] = useState('CUP|EFECTIVO');
+  const [montoPagoTexto, setMontoPagoTexto] = useState('');
+  const [tasas, setTasas] = useState<TasasSnapshot | null>(null);
+  const tasasRef = useRef<TasasSnapshot | null>(null);
+  const pagoEditado = useRef(false);
   const [desde, setDesde] = useState(() => hoyCuba());
   const [hasta, setHasta] = useState(() => hoyCuba());
   const [guardando, setGuardando] = useState(false);
@@ -100,6 +137,34 @@ export function GastosView({ usuario }: GastosViewProps) {
   const [deteniendo, setDeteniendo] = useState<DocServidor<PlantillaData> | null>(null);
 
   const cargaEnCurso = useRef(false);
+
+  const cargarTasas = useCallback(async (): Promise<TasasSnapshot | null> => {
+    try {
+      const resp = await apiFetch('/docs/config/global', { cache: 'no-store' });
+      const cuerpo = (await resp.json().catch(() => null)) as { data?: { tasas_actuales?: TasasSnapshot } } | null;
+      const t = cuerpo?.data?.tasas_actuales ?? null;
+      if (resp.ok && t) {
+        tasasRef.current = t;
+        setTasas(t);
+        return t;
+      }
+    } catch {
+      /* sin tasas: solo se puede pagar en CUP sin escribir el importe */
+    }
+    return tasasRef.current;
+  }, []);
+
+  useEffect(() => {
+    void cargarTasas();
+  }, [cargarTasas]);
+
+  // Sugerencia del importe en otra moneda, mientras no lo hayas escrito tú.
+  useEffect(() => {
+    const mon = opcionPago.split('|')[0] as Moneda;
+    if (opcionPago === 'NINGUNO' || mon === 'CUP' || !tasas || pagoEditado.current) return;
+    const c = convertirDesdeCupCentavos(parsearTextoACentavos(montoTexto), mon, tasas);
+    setMontoPagoTexto(c > 0 ? (c / 100).toFixed(2) : '');
+  }, [opcionPago, montoTexto, tasas]);
 
   const leerLista = useCallback(async <T,>(tipo: string): Promise<Array<DocServidor<T>>> => {
     const resp = await apiFetch(`/docs/${tipo}`, { cache: 'no-store' });
@@ -118,6 +183,7 @@ export function GastosView({ usuario }: GastosViewProps) {
       let creados = 0;
       let fallidos = 0;
       let quedan = 0;
+      const tasasAhora = lista.some((x) => x.data.pago_moneda && x.data.pago_moneda !== 'CUP') ? await cargarTasas() : tasasRef.current;
       for (const p of lista) {
         if (!p.data.activo) continue;
         const periodos = periodosDePlantilla(
@@ -143,6 +209,7 @@ export function GastosView({ usuario }: GastosViewProps) {
                 categoria: p.data.categoria,
                 descripcion: p.data.descripcion,
                 monto_cup_centavos: p.data.monto_cup_centavos,
+                ...pagoDePlantilla(p.data, per.inicio, hoy, tasasAhora),
               },
             }),
           });
@@ -153,7 +220,7 @@ export function GastosView({ usuario }: GastosViewProps) {
       }
       return { creados, fallidos, quedan };
     },
-    []
+    [cargarTasas]
   );
 
   const cargar = useCallback(async () => {
@@ -224,6 +291,9 @@ export function GastosView({ usuario }: GastosViewProps) {
     setDesde(hoy);
     setHasta(hoy);
     setErrorForm(null);
+    pagoEditado.current = false;
+    setOpcionPago('CUP|EFECTIVO');
+    setMontoPagoTexto('');
     setFormAbierto(true);
   };
 
@@ -241,6 +311,15 @@ export function GastosView({ usuario }: GastosViewProps) {
       }
       if (diasEntre(desde, hasta) + 1 > 366) return setErrorForm('Un gasto no puede cubrir más de 366 días.');
     }
+    let pago: GastoData['pago'] | undefined;
+    if (opcionPago !== 'NINGUNO') {
+      const [mon, via] = opcionPago.split('|') as [Moneda, 'EFECTIVO' | 'TRANSFERENCIA'];
+      if (repeticion === 'UNA_VEZ') {
+        const importe = mon === 'CUP' ? monto : parsearTextoACentavos(montoPagoTexto);
+        if (importe <= 0) return setErrorForm(`Escribe cuánto pagaste en ${mon}.`);
+        pago = { moneda: mon, via, importe_centavos: importe, ...(desde <= hoyCuba() ? { fecha: desde } : {}) };
+      }
+    }
     setGuardando(true);
     try {
       if (repeticion === 'UNA_VEZ') {
@@ -250,7 +329,7 @@ export function GastosView({ usuario }: GastosViewProps) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             version: 0,
-            data: { id, desde, hasta, categoria, descripcion: desc, monto_cup_centavos: monto },
+            data: { id, desde, hasta, categoria, descripcion: desc, monto_cup_centavos: monto, ...(pago ? { pago } : {}) },
           }),
         });
         if (!resp.ok) {
@@ -273,6 +352,7 @@ export function GastosView({ usuario }: GastosViewProps) {
               desde,
               hasta: null,
               activo: true,
+              ...(opcionPago !== 'NINGUNO' ? { pago_moneda: opcionPago.split('|')[0], pago_via: opcionPago.split('|')[1] } : {}),
             },
           }),
         });
@@ -394,6 +474,7 @@ export function GastosView({ usuario }: GastosViewProps) {
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   {ETIQUETA_FRECUENCIA[p.data.frecuencia]} · desde {fechaCorta(p.data.desde)} ·{' '}
                   {etiquetaCategoriaGasto(p.data.categoria)}
+                  {p.data.pago_moneda && p.data.pago_via ? ` · se paga en ${p.data.pago_moneda} (${ETIQ_VIA_PAGO[p.data.pago_via]})` : ''}
                 </p>
               </div>
               <span className="text-sm font-extrabold tabular-nums text-slate-900 dark:text-white">
@@ -479,6 +560,11 @@ export function GastosView({ usuario }: GastosViewProps) {
                   {formatearMoneda(g.data.monto_cup_centavos, 'CUP')}
                 </span>
               </div>
+              {g.data.pago && (
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Pagado con {formatearMoneda(g.data.pago.importe_centavos, g.data.pago.moneda)} · {ETIQ_VIA_PAGO[g.data.pago.via]}
+                </p>
+              )}
               {anulado ? (
                 <p className="mt-1.5 text-[11px] font-semibold text-red-700 dark:text-red-400">
                   Anulado por {g.data.anulado_por_nombre ?? '—'}: {g.data.anulado_motivo}
@@ -569,6 +655,49 @@ export function GastosView({ usuario }: GastosViewProps) {
                 placeholder="0.00"
                 className={`${CLASE_INPUT} text-base font-bold tabular-nums`}
               />
+            </div>
+
+            <div>
+              <label htmlFor="g-pago" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                ¿Con qué lo pagaste?
+              </label>
+              <select
+                id="g-pago"
+                value={opcionPago}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setOpcionPago(v);
+                  pagoEditado.current = false;
+                }}
+                className={CLASE_INPUT}
+              >
+                {OPCIONES_PAGO.map((o) => (
+                  <option key={o.valor} value={o.valor}>
+                    {o.texto}
+                  </option>
+                ))}
+              </select>
+              {opcionPago !== 'NINGUNO' && opcionPago.split('|')[0] !== 'CUP' && repeticion === 'UNA_VEZ' && (
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={montoPagoTexto}
+                  onChange={(e) => {
+                    pagoEditado.current = true;
+                    setMontoPagoTexto(e.target.value);
+                  }}
+                  placeholder={`Cuánto pagaste en ${opcionPago.split('|')[0]}`}
+                  aria-label={`Importe pagado en ${opcionPago.split('|')[0]}`}
+                  className={`${CLASE_INPUT} mt-1.5 tabular-nums`}
+                />
+              )}
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                {opcionPago === 'NINGUNO'
+                  ? 'Solo queda registrado: no baja el dinero de la caja general.'
+                  : repeticion !== 'UNA_VEZ'
+                    ? 'Cada vez que toque, saldrá de la caja general (si es en otra moneda, se convierte con la tasa de ese día).'
+                    : 'Este dinero sale de la caja general.'}
+              </p>
             </div>
 
             <div>
