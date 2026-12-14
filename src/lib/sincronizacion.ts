@@ -938,7 +938,12 @@ function fusionarConfigRemota(
     redondeoServer === 10 ||
     redondeoServer === 50
       ? redondeoServer
-      : (localConfig?.redondeo_precio_cup ?? (0 as unknown as Configuracion['redondeo_precio_cup']));
+      : localConfig?.redondeo_precio_cup === 1 ||
+          localConfig?.redondeo_precio_cup === 5 ||
+          localConfig?.redondeo_precio_cup === 10 ||
+          localConfig?.redondeo_precio_cup === 50
+        ? localConfig.redondeo_precio_cup
+        : 5;
 
   const impuesto =
     typeof serverData.impuesto_ventas_bp === 'number' &&
@@ -1170,8 +1175,11 @@ function construirPayloadConfigParaServidor(
   configLocal: Record<string, unknown>,
   ultimoDatoServidor?: Record<string, unknown> | null
 ): Record<string, unknown> {
+  const red = configLocal.redondeo_precio_cup;
+  const redondeoOk = red === 1 || red === 5 || red === 10 || red === 50 ? red : 5;
   return {
     ...configLocal,
+    redondeo_precio_cup: redondeoOk,
     siguiente_folio_venta:
       ultimoDatoServidor && typeof ultimoDatoServidor.siguiente_folio_venta === 'number'
         ? ultimoDatoServidor.siguiente_folio_venta
