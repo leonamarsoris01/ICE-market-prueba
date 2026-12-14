@@ -21,6 +21,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AjustesRespaldoView } from './components/AjustesRespaldoView';
 import { CajaView } from './components/CajaView';
 import { MetaSemanalBanner } from './components/MetaSemanalBanner';
+import { RelojAviso } from './components/RelojAviso';
+import { AvisosRelojDueno } from './components/AvisosRelojDueno';
 import { HistorialVentasView } from './components/HistorialVentasView';
 import { InventarioView } from './components/InventarioView';
 import { PinLockScreen } from './components/PinLockScreen';
@@ -846,6 +848,9 @@ export default function App() {
           </button>
         </div>
       )}
+
+      <RelojAviso />
+      {esGestion && <AvisosRelojDueno />}
 
       {/* Meta semanal: solo aparece si el Dueño te configuró una */}
       <MetaSemanalBanner

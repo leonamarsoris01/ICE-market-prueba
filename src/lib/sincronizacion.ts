@@ -2,6 +2,7 @@ import { abrirDB, registrarHandlerCambioSync } from '../db/indexedDb';
 import { calcularLotesPorProducto } from './calculos';
 import { generarId, sha256Hex } from './crypto';
 import { obtenerFechaHoraLocal } from './dinero';
+import { leerDesfaseReloj } from './reloj';
 import {
   apiFetch,
   leerSesionServidor,
@@ -1547,6 +1548,7 @@ async function enviarVentaCola(
       subtotal_cup_centavos: mov.importe_cup_centavos,
       precio_unitario_centavos: precioUnitarioPorProducto.get(mov.producto_id) ?? 0,
     })),
+    ...(leerDesfaseReloj() !== null ? { desfase_reloj_s: leerDesfaseReloj() } : {}),
   };
 
   try {

@@ -1,5 +1,6 @@
 import { generarSalt, hashPin } from './crypto';
 import type { RolUsuario, UsuarioSesion } from '../types/modelo';
+import { registrarHoraServidor } from './reloj';
 
 export const API_URL = 'https://ice-api.leonamarsoris01.workers.dev';
 
@@ -448,6 +449,12 @@ export async function apiFetch(ruta: string, opciones: RequestInit = {}): Promis
     ...opciones,
     headers,
   });
+
+  try {
+    registrarHoraServidor(resp.headers.get('X-Hora-Servidor'));
+  } catch {
+    /* la hora es solo informativa */
+  }
 
   if (resp.status === 401) {
     // No se borra la sesión local ni se saca al usuario: solo se marca vencida para renovarla con el PIN.
