@@ -50,8 +50,14 @@ export function MetaSemanalBanner({ usuarioId, refrescarClave }: MetaSemanalBann
   const enCurso = useRef(false);
   const temporizador = useRef<number | null>(null);
 
+  const repetir = useRef(false);
+
   const cargar = useCallback(async () => {
-    if (enCurso.current) return;
+    // Si ya hay una consulta en curso, se pide otra apenas termine (no se pierde ningún aviso).
+    if (enCurso.current) {
+      repetir.current = true;
+      return;
+    }
     enCurso.current = true;
     try {
       setMeta(await obtenerMiMeta());
@@ -59,11 +65,23 @@ export function MetaSemanalBanner({ usuarioId, refrescarClave }: MetaSemanalBann
       /* sin conexión: se queda con el último avance conocido */
     } finally {
       enCurso.current = false;
+      if (repetir.current) {
+        repetir.current = false;
+        void cargar();
+      }
     }
   }, []);
 
+  // Al registrar o sincronizar una venta: consulta ya y otra vez unos segundos después,
+  // porque la venta puede tardar en llegar al servidor.
   useEffect(() => {
     void cargar();
+    const t1 = window.setTimeout(() => void cargar(), 2500);
+    const t2 = window.setTimeout(() => void cargar(), 7000);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
   }, [cargar, refrescarClave]);
 
   useEffect(() => {
