@@ -75,6 +75,7 @@ import {
   type Venta,
   type VentaItem,
 } from '../types/modelo';
+import { apiFetch } from '../lib/servidor';
 import { HistorialCambiosSection } from './HistorialCambiosSection';
 import { UsuariosServidorSection } from './UsuariosServidorSection';
 
@@ -503,6 +504,32 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
     }
   };
 
+  const manejarExportarServidor = async () => {
+    setProcesando(true);
+    try {
+      const resp = await apiFetch('/respaldo', { cache: 'no-store' });
+      if (!resp.ok) {
+        const e = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(e?.error ?? 'No se pudo descargar el respaldo del servidor. Hace falta internet.');
+      }
+      const texto = await resp.text();
+      const { fecha, hora } = obtenerFechaHoraLocal();
+      descargarArchivo(
+        `respaldo-servidor-${fecha}_${hora.replace(/:/g, '-')}.json`,
+        texto,
+        'application/json;charset=utf-8'
+      );
+      // Anota la fecha del respaldo (quita el aviso de +24 h) y su registro en este teléfono.
+      await exportarRespaldoJSON(usuario);
+      await onRefrescar();
+      mostrarOk('Respaldo completo del servidor descargado. Guárdalo también fuera de este teléfono (correo o nube).');
+    } catch (err) {
+      mostrarErr(err);
+    } finally {
+      setProcesando(false);
+    }
+  };
+
   const manejarImportarJSON = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -706,6 +733,18 @@ export const AjustesRespaldoView: React.FC<AjustesRespaldoViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={procesando}
+            onClick={() => void manejarExportarServidor()}
+            className="sm:col-span-2 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 text-sm font-bold text-white"
+          >
+            <Download className="h-4 w-4" />
+            <span>Respaldo completo del servidor (.json)</span>
+          </button>
+          <p className="sm:col-span-2 text-[11px] text-slate-500 dark:text-slate-400">
+            Incluye ventas, gastos, sueldos, caja general, cajas, usuarios (sin PIN) y el historial. Es el respaldo que sirve si algo le pasa al servidor.
+          </p>
           <button
             type="button"
             disabled={procesando}
