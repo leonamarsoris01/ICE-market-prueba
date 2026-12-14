@@ -50,7 +50,38 @@ export function suscribirSesionExpirada(listener: (mensaje: string) => void): ()
   };
 }
 
+/**
+ * La sesión del servidor vence a las 12 h. Cuando eso pasa NO se saca al usuario de la app:
+ * se marca como vencida (para avisar y renovarla con el PIN) y los envíos esperan en cola.
+ */
+let sesionServidorVencidaFlag = false;
+const sesionRenovadaListeners = new Set<() => void>();
+
+export function sesionServidorVencida(): boolean {
+  return sesionServidorVencidaFlag;
+}
+
+export function suscribirSesionRenovada(listener: () => void): () => void {
+  sesionRenovadaListeners.add(listener);
+  return () => {
+    sesionRenovadaListeners.delete(listener);
+  };
+}
+
+export function limpiarSesionVencida(): void {
+  if (!sesionServidorVencidaFlag) return;
+  sesionServidorVencidaFlag = false;
+  for (const listener of sesionRenovadaListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignorar errores en listeners de UI
+    }
+  }
+}
+
 export function notificarSesionExpirada(mensaje: string): void {
+  sesionServidorVencidaFlag = true;
   for (const listener of sesionExpiradaListeners) {
     try {
       listener(mensaje);
@@ -316,6 +347,7 @@ export async function login(nombre: string, pin: string): Promise<ResultadoLogin
       usuario: usuarioMapeado,
       guardado_en: new Date().toISOString(),
     });
+    limpiarSesionVencida();
 
     return {
       ok: true,
@@ -385,6 +417,7 @@ export async function cambiarPinServidor(
       usuario: usuarioActualizado,
       guardado_en: new Date().toISOString(),
     });
+    limpiarSesionVencida();
 
     return {
       token: nuevoToken,
@@ -417,8 +450,8 @@ export async function apiFetch(ruta: string, opciones: RequestInit = {}): Promis
   });
 
   if (resp.status === 401) {
-    borrarSesionServidor();
-    notificarSesionExpirada('Tu sesión expiró. Vuelve a entrar.');
+    // No se borra la sesión local ni se saca al usuario: solo se marca vencida para renovarla con el PIN.
+    notificarSesionExpirada('La sesión con el servidor venció.');
   }
 
   return resp;

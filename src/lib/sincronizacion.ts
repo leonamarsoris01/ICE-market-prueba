@@ -2,7 +2,12 @@ import { abrirDB, registrarHandlerCambioSync } from '../db/indexedDb';
 import { calcularLotesPorProducto } from './calculos';
 import { generarId, sha256Hex } from './crypto';
 import { obtenerFechaHoraLocal } from './dinero';
-import { apiFetch, leerSesionServidor, notificarSesionExpirada } from './servidor';
+import {
+  apiFetch,
+  leerSesionServidor,
+  notificarSesionExpirada,
+  sesionServidorVencida,
+} from './servidor';
 import type {
   Configuracion,
   DatosAnulacion,
@@ -46,6 +51,7 @@ const APP_STORE_VENTA_ITEMS = 'venta_items';
 const APP_STORE_MOVIMIENTOS_INVENTARIO = 'movimientos_inventario';
 
 const AJUSTE_CORTE_EN = 'corte_en';
+const AJUSTE_CORTE_IDS = 'corte_ids_previos';
 const AJUSTE_INVENTARIO_INICIAL_SUBIDO = 'inventario_inicial_subido';
 const AJUSTE_MOV_SEQ = 'mov_seq';
 const AJUSTE_ANUL_SEQ = 'anul_seq';
@@ -367,69 +373,85 @@ async function leerCorteEn(): Promise<string | null> {
   return Number.isFinite(Date.parse(reg.valor)) ? reg.valor : null;
 }
 
-async function depurarColaAnteriorACorte(corteEn: string): Promise<void> {
-  const corteMs = Date.parse(corteEn);
-  if (!Number.isFinite(corteMs)) return;
+/**
+ * El "corte" separa lo que ya cubre el inventario inicial subido (no se reenvía) de lo nuevo (sí se envía).
+ * Se decide por IDENTIFICADOR, nunca comparando relojes: así un reloj mal puesto no puede hacer que una
+ * venta nueva se descarte. Si el corte es antiguo (sin lista de ids), se calcula una vez con la fecha.
+ */
+interface InfoCorte {
+  corteEn: string | null;
+  idsPrevios: Set<string> | null;
+}
 
+async function leerIdsPreviosAlCorte(): Promise<Set<string> | null> {
+  const db = await abrirSyncDB();
+  const tx = db.transaction([STORE_AJUSTES], 'readonly');
+  const reg = await reqToPromise<RegistroAjusteSync | undefined>(
+    tx.objectStore(STORE_AJUSTES).get(AJUSTE_CORTE_IDS)
+  );
+  if (!reg || !Array.isArray(reg.valor)) return null;
+  return new Set((reg.valor as unknown[]).filter((x): x is string => typeof x === 'string'));
+}
+
+async function listarIdsLocalesAnterioresA(corteMs: number | null): Promise<string[]> {
+  const dbApp = await abrirDB();
+  const txApp = dbApp.transaction([APP_STORE_VENTAS, APP_STORE_MOVIMIENTOS_INVENTARIO], 'readonly');
+  const [ventas, movs] = await Promise.all([
+    reqToPromise<Venta[]>(txApp.objectStore(APP_STORE_VENTAS).getAll()),
+    reqToPromise<MovimientoInventario[]>(txApp.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO).getAll()),
+  ]);
+  const ids: string[] = [];
+  const entra = (creadoEn: string) => {
+    if (corteMs === null) return true;
+    const ms = Date.parse(creadoEn);
+    return Number.isFinite(ms) && ms <= corteMs;
+  };
+  for (const v of ventas) if (entra(v.creado_en)) ids.push(v.id);
+  for (const m of movs) if (entra(m.creado_en)) ids.push(m.id);
+  return ids;
+}
+
+async function leerInfoCorte(): Promise<InfoCorte> {
+  const corteEn = await leerCorteEn();
+  if (!corteEn) return { corteEn: null, idsPrevios: null };
+  let ids = await leerIdsPreviosAlCorte();
+  if (ids === null) {
+    // Corte antiguo: se fija una sola vez la lista de ids que ya existían en ese momento
+    ids = new Set(await listarIdsLocalesAnterioresA(Date.parse(corteEn)));
+    const db = await abrirSyncDB();
+    const tx = db.transaction([STORE_AJUSTES], 'readwrite');
+    tx.objectStore(STORE_AJUSTES).put({
+      clave: AJUSTE_CORTE_IDS,
+      valor: Array.from(ids),
+    } satisfies RegistroAjusteSync);
+    await txDone(tx);
+  }
+  return { corteEn, idsPrevios: ids };
+}
+
+function esPrevioAlCorte(info: InfoCorte, id: string, creadoEn: string): boolean {
+  if (!info.corteEn) return false;
+  if (info.idsPrevios) return info.idsPrevios.has(id);
+  const c = Date.parse(info.corteEn);
+  const m = Date.parse(creadoEn);
+  return Number.isFinite(c) && Number.isFinite(m) && m <= c;
+}
+
+async function depurarColaAnteriorACorte(idsPrevios: Set<string>): Promise<void> {
+  if (idsPrevios.size === 0) return;
   const dbSync = await abrirSyncDB();
   const txCola = dbSync.transaction([STORE_COLA_ENVIO], 'readonly');
   const items = await reqToPromise<RegistroColaEnvio[]>(
     txCola.objectStore(STORE_COLA_ENVIO).getAll()
   );
-  if (items.length === 0) return;
-
-  const ventasIds = Array.from(
-    new Set(items.filter((i) => i.tipo === 'venta' || i.tipo === 'anular').map((i) => i.venta_id))
-  );
-  const movIds = Array.from(
-    new Set(
-      items
-        .filter((i) => i.tipo === 'mov' || i.tipo === 'anular_mov')
-        .map((i) => i.mov_id ?? i.venta_id)
-    )
-  );
-
-  const dbApp = await abrirDB();
-  const txApp = dbApp.transaction(
-    [APP_STORE_VENTAS, APP_STORE_MOVIMIENTOS_INVENTARIO],
-    'readonly'
-  );
-  const ventasStore = txApp.objectStore(APP_STORE_VENTAS);
-  const movsStore = txApp.objectStore(APP_STORE_MOVIMIENTOS_INVENTARIO);
-
-  const [ventas, movs] = await Promise.all([
-    Promise.all(ventasIds.map((vid) => reqToPromise<Venta | undefined>(ventasStore.get(vid)))),
-    Promise.all(
-      movIds.map((mid) => reqToPromise<MovimientoInventario | undefined>(movsStore.get(mid)))
-    ),
-  ]);
-
-  const ventaPorId = new Map<string, Venta>();
-  for (let i = 0; i < ventasIds.length; i++) {
-    const v = ventas[i];
-    if (v) ventaPorId.set(ventasIds[i], v);
-  }
-  const movPorId = new Map<string, MovimientoInventario>();
-  for (let i = 0; i < movIds.length; i++) {
-    const m = movs[i];
-    if (m) movPorId.set(movIds[i], m);
-  }
-
   const clavesABorrar: string[] = [];
   for (const item of items) {
-    let fechaMs = Date.parse(item.creado_en);
     if (item.tipo === 'venta' || item.tipo === 'anular') {
-      const venta = ventaPorId.get(item.venta_id);
-      if (venta) fechaMs = Date.parse(venta.creado_en);
-    } else {
-      const mov = movPorId.get(item.mov_id ?? item.venta_id);
-      if (mov) fechaMs = Date.parse(mov.creado_en);
-    }
-    if (Number.isFinite(fechaMs) && fechaMs <= corteMs) {
-      clavesABorrar.push(item.clave);
+      if (idsPrevios.has(item.venta_id)) clavesABorrar.push(item.clave);
+    } else if (item.tipo === 'mov' || item.tipo === 'anular_mov') {
+      if (idsPrevios.has(item.mov_id ?? item.venta_id)) clavesABorrar.push(item.clave);
     }
   }
-
   if (clavesABorrar.length > 0) {
     const txDel = dbSync.transaction([STORE_COLA_ENVIO], 'readwrite');
     const delStore = txDel.objectStore(STORE_COLA_ENVIO);
@@ -440,15 +462,17 @@ async function depurarColaAnteriorACorte(corteEn: string): Promise<void> {
   }
 }
 
-async function guardarCorteEn(iso: string): Promise<void> {
+async function guardarCorteEn(iso: string, congelarPrevios: boolean): Promise<void> {
+  // congelarPrevios=true: todo lo local existente ya está cubierto por el inventario inicial que se sube.
+  // congelarPrevios=false: nada local es "previo"; todo lo pendiente debe enviarse.
+  const idsPrevios = congelarPrevios ? await listarIdsLocalesAnterioresA(null) : [];
   const db = await abrirSyncDB();
   const tx = db.transaction([STORE_AJUSTES], 'readwrite');
-  tx.objectStore(STORE_AJUSTES).put({
-    clave: AJUSTE_CORTE_EN,
-    valor: iso,
-  } satisfies RegistroAjusteSync);
+  const store = tx.objectStore(STORE_AJUSTES);
+  store.put({ clave: AJUSTE_CORTE_EN, valor: iso } satisfies RegistroAjusteSync);
+  store.put({ clave: AJUSTE_CORTE_IDS, valor: idsPrevios } satisfies RegistroAjusteSync);
   await txDone(tx);
-  await depurarColaAnteriorACorte(iso);
+  await depurarColaAnteriorACorte(new Set(idsPrevios));
 }
 
 async function marcarInventarioInicialSubido(): Promise<void> {
@@ -1386,7 +1410,7 @@ async function verificarOCrearCorteDesdeStockSiFalta(): Promise<{
     const body = (await resp.json().catch(() => null)) as unknown;
     if (respuestaStockTieneFilas(body)) {
       const ahora = new Date().toISOString();
-      await guardarCorteEn(ahora);
+      await guardarCorteEn(ahora, false);
       return { corteEn: ahora, noAutorizado: false };
     }
     return { corteEn: null, noAutorizado: false };
@@ -1467,7 +1491,7 @@ function extraerMensajeErrorServidor(body: unknown, fallback: string): string {
 
 async function enviarVentaCola(
   reg: RegistroColaEnvio,
-  corteEn: string
+  corte: InfoCorte
 ): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
   const { venta, items, movimientos } = await leerDatosLocalesVenta(reg.venta_id);
   if (!venta) {
@@ -1475,9 +1499,7 @@ async function enviarVentaCola(
     return 'SALTADA';
   }
 
-  const corteMs = Date.parse(corteEn);
-  const ventaMs = Date.parse(venta.creado_en);
-  if (Number.isFinite(corteMs) && Number.isFinite(ventaMs) && ventaMs <= corteMs) {
+  if (esPrevioAlCorte(corte, venta.id, venta.creado_en)) {
     await quitarRegistroColaEnvio(reg.clave);
     await quitarRegistroColaEnvio(claveCola('anular', reg.venta_id));
     return 'SALTADA';
@@ -1660,7 +1682,7 @@ async function enviarAnulacionCola(
 
 async function enviarMovimientoCola(
   reg: RegistroColaEnvio,
-  corteEn: string
+  corte: InfoCorte
 ): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
   const movId = reg.mov_id ?? reg.venta_id;
   const mov = await leerMovimientoLocal(movId);
@@ -1669,9 +1691,7 @@ async function enviarMovimientoCola(
     return 'SALTADA';
   }
 
-  const corteMs = Date.parse(corteEn);
-  const movMs = Date.parse(mov.creado_en);
-  if (Number.isFinite(corteMs) && Number.isFinite(movMs) && movMs <= corteMs) {
+  if (esPrevioAlCorte(corte, mov.id, mov.creado_en)) {
     await quitarRegistroColaEnvio(reg.clave);
     await quitarRegistroColaEnvio(claveCola('anular_mov', movId));
     return 'SALTADA';
@@ -1756,7 +1776,7 @@ async function enviarMovimientoCola(
 
 async function enviarAnulacionMovCola(
   reg: RegistroColaEnvio,
-  corteEn: string
+  corte: InfoCorte
 ): Promise<'ENVIADA' | 'RECHAZADA' | 'SALTADA' | 'REINTENTAR' | 'NO_AUTORIZADO'> {
   const movId = reg.mov_id ?? reg.venta_id;
   const movPendiente = await leerRegistroColaEnvio(claveCola('mov', movId));
@@ -1771,9 +1791,7 @@ async function enviarAnulacionMovCola(
     return 'SALTADA';
   }
 
-  const corteMs = Date.parse(corteEn);
-  const movMs = Date.parse(mov.creado_en);
-  if (Number.isFinite(corteMs) && Number.isFinite(movMs) && movMs <= corteMs) {
+  if (esPrevioAlCorte(corte, mov.id, mov.creado_en)) {
     // Anterior al corte (nunca se envió al servidor); queda solo local
     await quitarRegistroColaEnvio(reg.clave);
     return 'SALTADA';
@@ -2597,6 +2615,9 @@ async function procesarColaEnvio(usuario?: UsuarioSesion | null): Promise<{
     return { huboCambiosLocales: false, noAutorizado: true, colaVaciada: false };
   }
 
+  const infoCorte: InfoCorte = corteRes.corteEn
+    ? await leerInfoCorte()
+    : { corteEn: null, idsPrevios: null };
   const cola = await listarColaEnvio();
   const pendientes = cola.filter((r) => r.estado === 'pendiente');
   let huboCambiosLocales = false;
@@ -2611,11 +2632,11 @@ async function procesarColaEnvio(usuario?: UsuarioSesion | null): Promise<{
         continue;
       }
       if (reg.tipo === 'venta') {
-        res = await enviarVentaCola(reg, corteRes.corteEn);
+        res = await enviarVentaCola(reg, infoCorte);
       } else if (reg.tipo === 'mov') {
-        res = await enviarMovimientoCola(reg, corteRes.corteEn);
+        res = await enviarMovimientoCola(reg, infoCorte);
       } else {
-        res = await enviarAnulacionMovCola(reg, corteRes.corteEn);
+        res = await enviarAnulacionMovCola(reg, infoCorte);
       }
     } else if (reg.tipo === 'anular') {
       res = await enviarAnulacionCola(reg);
@@ -3431,7 +3452,7 @@ export async function reintentarEnvioRechazado(clave: string): Promise<void> {
   await emitirEstadoSync();
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-  if (!leerSesionServidor()?.token) return;
+  if (!leerSesionServidor()?.token || sesionServidorVencida()) return;
 
   await (colaPush = colaPush
     .catch(() => undefined)
@@ -4030,7 +4051,7 @@ export function sincronizarConServidor(usuario?: UsuarioSesion | null): Promise<
         await emitirEstadoSync();
         return;
       }
-      if (!leerSesionServidor()?.token) {
+      if (!leerSesionServidor()?.token || sesionServidorVencida()) {
         await emitirEstadoSync();
         return;
       }
@@ -4085,14 +4106,13 @@ export async function notificarCambioLocalSync(params: {
 
   if (params.tipo === 'venta') {
     if (!params.usuario && !leerSesionServidor()?.token) return;
-    const corteEn = await leerCorteEn();
-    const corteMs = corteEn ? Date.parse(corteEn) : NaN;
+    const infoCorte = await leerInfoCorte();
 
     let huboEncolado = false;
     for (const ventaId of idsUnicos) {
       const { venta } = await leerDatosLocalesVenta(ventaId);
       if (!venta || venta.importada_servidor) continue;
-      if (Number.isFinite(corteMs) && Date.parse(venta.creado_en) <= corteMs) {
+      if (esPrevioAlCorte(infoCorte, venta.id, venta.creado_en)) {
         continue;
       }
       await guardarRegistroColaEnvio({
@@ -4111,7 +4131,7 @@ export async function notificarCambioLocalSync(params: {
     await emitirEstadoSync();
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (!leerSesionServidor()?.token) return;
+    if (!leerSesionServidor()?.token || sesionServidorVencida()) return;
 
     colaPush = colaPush
       .catch(() => undefined)
@@ -4166,7 +4186,7 @@ export async function notificarCambioLocalSync(params: {
     await emitirEstadoSync();
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (!leerSesionServidor()?.token) return;
+    if (!leerSesionServidor()?.token || sesionServidorVencida()) return;
 
     colaPush = colaPush
       .catch(() => undefined)
@@ -4194,14 +4214,13 @@ export async function notificarCambioLocalSync(params: {
 
   if (params.tipo === 'mov') {
     if (!params.usuario && !leerSesionServidor()?.token) return;
-    const corteEn = await leerCorteEn();
-    const corteMs = corteEn ? Date.parse(corteEn) : NaN;
+    const infoCorte = await leerInfoCorte();
 
     let huboEncolado = false;
     for (const movId of idsUnicos) {
       const mov = await leerMovimientoLocal(movId);
       if (!mov || !esTipoMovimientoManualSincronizable(mov.tipo)) continue;
-      if (Number.isFinite(corteMs) && Date.parse(mov.creado_en) <= corteMs) {
+      if (esPrevioAlCorte(infoCorte, mov.id, mov.creado_en)) {
         continue;
       }
       await guardarRegistroColaEnvio({
@@ -4221,7 +4240,7 @@ export async function notificarCambioLocalSync(params: {
     await emitirEstadoSync();
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (!leerSesionServidor()?.token) return;
+    if (!leerSesionServidor()?.token || sesionServidorVencida()) return;
 
     colaPush = colaPush
       .catch(() => undefined)
@@ -4249,8 +4268,7 @@ export async function notificarCambioLocalSync(params: {
 
   if (params.tipo === 'anular_mov') {
     if (!params.usuario && !leerSesionServidor()?.token) return;
-    const corteEn = await leerCorteEn();
-    const corteMs = corteEn ? Date.parse(corteEn) : NaN;
+    const infoCorte = await leerInfoCorte();
 
     let huboEncolado = false;
     for (const movId of idsUnicos) {
@@ -4261,8 +4279,8 @@ export async function notificarCambioLocalSync(params: {
       if (!mov || mov.tipo === 'VENTA' || mov.tipo === 'REINGRESO_ANULACION') {
         continue;
       }
-      if (Number.isFinite(corteMs)) {
-        if (Date.parse(mov.creado_en) <= corteMs) {
+      if (infoCorte.corteEn) {
+        if (esPrevioAlCorte(infoCorte, mov.id, mov.creado_en)) {
           continue;
         }
       } else if (!movEnCola) {
@@ -4287,7 +4305,7 @@ export async function notificarCambioLocalSync(params: {
     await emitirEstadoSync();
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (!leerSesionServidor()?.token) return;
+    if (!leerSesionServidor()?.token || sesionServidorVencida()) return;
 
     colaPush = colaPush
       .catch(() => undefined)
@@ -4320,7 +4338,7 @@ export async function notificarCambioLocalSync(params: {
   await emitirEstadoSync();
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-  if (!leerSesionServidor()?.token) return;
+  if (!leerSesionServidor()?.token || sesionServidorVencida()) return;
 
   const usuarioActivo = params.usuario;
   colaPush = colaPush
@@ -4441,6 +4459,11 @@ export async function subirInventarioInicial(
   if (!leerSesionServidor()?.token) {
     throw new Error('Tu sesión expiró. Vuelve a entrar.');
   }
+  if ((await leerEstadoAjustesSync()).inventario_inicial_subido) {
+    throw new Error(
+      'El inventario inicial ya se subió desde este dispositivo. Para añadir mercancía usa "Entrada" en Stock.'
+    );
+  }
 
   const db = await abrirDB();
   const tx = db.transaction([APP_STORE_PRODUCTOS, APP_STORE_MOVIMIENTOS_INVENTARIO], 'readonly');
@@ -4555,7 +4578,7 @@ export async function subirInventarioInicial(
     }
 
     if (errores === 0) {
-      await guardarCorteEn(new Date().toISOString());
+      await guardarCorteEn(new Date().toISOString(), true);
       await marcarInventarioInicialSubido();
       emitirDatosActualizados();
     }

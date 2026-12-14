@@ -48,7 +48,10 @@ import {
 } from './lib/eltoque';
 import {
   borrarSesionServidor,
+  login as loginServidor,
+  sesionServidorVencida,
   suscribirSesionExpirada,
+  suscribirSesionRenovada,
 } from './lib/servidor';
 import {
   leerFoliosServidorMapa,
@@ -109,6 +112,11 @@ export default function App() {
   const [enfocarManualNonce, setEnfocarManualNonce] = useState(0);
   const [avisoSoloDuenoManual, setAvisoSoloDuenoManual] = useState(false);
   const [avisoSesion, setAvisoSesion] = useState<string | null>(null);
+  const [sesionVencida, setSesionVencida] = useState<boolean>(() => sesionServidorVencida());
+  const [renovando, setRenovando] = useState(false);
+  const [pinRenovar, setPinRenovar] = useState('');
+  const [errorRenovar, setErrorRenovar] = useState<string | null>(null);
+  const [cargandoRenovar, setCargandoRenovar] = useState(false);
   const [avisoLoginExterno, setAvisoLoginExterno] = useState<string | null>(null);
   const [syncEstado, setSyncEstado] = useState<EstadoSync>({
     sincronizando: false,
@@ -141,19 +149,22 @@ export default function App() {
   useEffect(() => {
     limpiarTokenEltoqueLegacy();
     const unsubHistorial = suscribirAvisoHistorial((msg) => setAvisoHistorial(msg));
-    const unsubSesion = suscribirSesionExpirada((msg) => {
-      setBloqueado(false);
-      setUsuario(null);
-      setTurnoActual(null);
-      setUltimoCierre(null);
-      setAvisoSesion(null);
-      setAvisoLoginExterno(msg);
+    // La sesión del servidor venció: NO se saca al usuario (se perdería el carrito). Se avisa y se renueva con el PIN.
+    const unsubSesion = suscribirSesionExpirada(() => {
+      setSesionVencida(true);
+    });
+    const unsubRenovada = suscribirSesionRenovada(() => {
+      setSesionVencida(false);
+      setRenovando(false);
+      setPinRenovar('');
+      setErrorRenovar(null);
     });
     const unsubEstadoSync = suscribirEstadoSync((est) => setSyncEstado(est));
     const unsubAvisosSync = suscribirAvisosSync((av) => setAvisoSync(av));
     return () => {
       unsubHistorial();
       unsubSesion();
+      unsubRenovada();
       unsubEstadoSync();
       unsubAvisosSync();
     };
@@ -187,6 +198,34 @@ export default function App() {
       // Ignorar si almacenamiento restringido
     }
   }, [temaOscuro]);
+
+  const renovarSesionConPin = useCallback(async () => {
+    const actual = usuarioRef.current;
+    if (!actual) return;
+    const pin = pinRenovar.trim();
+    if (!/^\d{6,8}$/.test(pin)) {
+      setErrorRenovar('Escribe tu PIN (6 a 8 dígitos).');
+      return;
+    }
+    setCargandoRenovar(true);
+    setErrorRenovar(null);
+    try {
+      const res = await loginServidor(actual.nombre, pin);
+      if (!res.ok) {
+        setErrorRenovar(res.mensaje);
+        return;
+      }
+      if (res.usuario.id !== actual.id) {
+        setErrorRenovar('Ese PIN pertenece a otra cuenta.');
+        borrarSesionServidor();
+        return;
+      }
+      void sincronizarConServidor(actual);
+    } finally {
+      setCargandoRenovar(false);
+      setPinRenovar('');
+    }
+  }, [pinRenovar]);
 
   const cerrarSesion = useCallback(() => {
     borrarSesionServidor();
@@ -368,8 +407,9 @@ export default function App() {
   }, [usuario, bloqueado]);
 
   // Sincronización con servidor: al entrar, al volver a primer plano, al recuperar conexión y cada 2 minutos
+  // (Sigue funcionando con la pantalla bloqueada: el bloqueo solo oculta la interfaz.)
   useEffect(() => {
-    if (!usuario || cargando || bloqueado) return;
+    if (!usuario || cargando) return;
 
     const dispararSync = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -396,7 +436,7 @@ export default function App() {
       window.removeEventListener('online', onOnline);
       window.clearInterval(intervalId);
     };
-  }, [usuario, cargando, bloqueado]);
+  }, [usuario, cargando]);
 
   const alertaTasaVieja = useMemo(() => {
     if (!estado) return false;
@@ -629,6 +669,57 @@ export default function App() {
           >
             <X className="h-3.5 w-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* Sesión del servidor vencida: se puede seguir trabajando; los envíos esperan hasta renovarla */}
+      {sesionVencida && (
+        <div
+          role="alert"
+          className="shrink-0 bg-amber-100 dark:bg-amber-950/80 border-b border-amber-300 dark:border-amber-800 px-3 py-2 text-xs font-bold text-amber-950 dark:text-amber-100"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0 break-words">
+              La sesión con el servidor venció. Puedes seguir vendiendo; los envíos esperan hasta renovarla.
+            </span>
+            <button
+              type="button"
+              onClick={() => setRenovando((v) => !v)}
+              className="shrink-0 min-h-[34px] rounded-lg bg-amber-800 px-3 py-1 text-xs font-bold text-white"
+            >
+              {renovando ? 'Cancelar' : 'Renovar sesión'}
+            </button>
+          </div>
+          {renovando && (
+            <form
+              className="mt-2 flex flex-wrap items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void renovarSesionConPin();
+              }}
+            >
+              <input
+                type="password"
+                inputMode="numeric"
+                autoComplete="current-password"
+                maxLength={8}
+                value={pinRenovar}
+                onChange={(e) => setPinRenovar(e.target.value.replace(/\D/g, ''))}
+                placeholder="Tu PIN"
+                className="min-h-[40px] w-36 rounded-lg border border-amber-400 bg-white dark:bg-slate-900 px-3 text-sm text-slate-900 dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={cargandoRenovar}
+                className="min-h-[40px] rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white disabled:opacity-50"
+              >
+                {cargandoRenovar ? 'Renovando...' : 'Renovar'}
+              </button>
+              {errorRenovar && (
+                <span className="text-xs font-bold text-red-700 dark:text-red-300">{errorRenovar}</span>
+              )}
+            </form>
+          )}
         </div>
       )}
 
