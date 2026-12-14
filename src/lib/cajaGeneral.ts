@@ -92,4 +92,4 @@ export const registrarMovimientoGeneral = (cuerpo: Record<string, unknown>) =>
   enviar('/general/movimientos', cuerpo, 'No se pudo guardar el movimiento.');
 
 export const anularMovimientoGeneral = (id: string, motivo: string) =>
-  enviar(`/general/movimientos/${encodeURIComponent(id)}/anular`, { motivo }, 'No se pudo anular.');
+  enviar(`/general/movimientos/${id}/anular`, { motivo }, 'No se pudo anular.');
