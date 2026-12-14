@@ -15,6 +15,7 @@ import {
 import { formatearMoneda, parsearTextoACentavos } from '../lib/dinero';
 import { fechaCorta, hoyCuba, sumarDias } from '../lib/gastos';
 import type { Moneda } from '../types/modelo';
+import { RentabilidadPanel } from './RentabilidadPanel';
 
 const CLASE_INPUT =
   'w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm text-slate-900 dark:text-white';
@@ -238,6 +239,8 @@ export function CajaGeneralView() {
           </div>
         </section>
       )}
+
+      <RentabilidadPanel />
 
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
         <h3 className="text-xs font-extrabold text-slate-800 dark:text-slate-100">Pagos y movimientos con su fecha</h3>
