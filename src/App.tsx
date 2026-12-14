@@ -20,6 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AjustesRespaldoView } from './components/AjustesRespaldoView';
 import { CajaView } from './components/CajaView';
+import { MetaSemanalBanner } from './components/MetaSemanalBanner';
 import { HistorialVentasView } from './components/HistorialVentasView';
 import { InventarioView } from './components/InventarioView';
 import { PinLockScreen } from './components/PinLockScreen';
@@ -845,6 +846,12 @@ export default function App() {
           </button>
         </div>
       )}
+
+      {/* Meta semanal: solo aparece si el Dueño te configuró una */}
+      <MetaSemanalBanner
+        usuarioId={usuario.id}
+        refrescarClave={estado.ventas.length + syncEstado.ventasPendientes * 1000}
+      />
 
       {/* Contenido principal */}
       <main className="flex-1 min-h-0 mx-auto w-full max-w-7xl overflow-hidden">

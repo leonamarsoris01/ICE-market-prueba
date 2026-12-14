@@ -28,3 +28,41 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* ---------- Barra de meta semanal (logro tipo videojuego) ---------- */
+@keyframes meta-brillo {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(320%); }
+}
+@keyframes meta-pulso {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.55); }
+  50% { box-shadow: 0 0 0 8px rgba(250, 204, 21, 0); }
+}
+@keyframes meta-trofeo {
+  0% { transform: scale(0.2) rotate(-25deg); opacity: 0; }
+  55% { transform: scale(1.35) rotate(8deg); opacity: 1; }
+  100% { transform: scale(1) rotate(0); opacity: 1; }
+}
+@keyframes meta-aparece {
+  0% { transform: translateY(14px) scale(0.92); opacity: 0; }
+  100% { transform: translateY(0) scale(1); opacity: 1; }
+}
+@keyframes meta-chispa {
+  0% { transform: translate(0, 0) scale(1); opacity: 1; }
+  100% { transform: translate(var(--dx), var(--dy)) scale(0.2); opacity: 0; }
+}
+.meta-brillo::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 35%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  animation: meta-brillo 2.4s ease-in-out infinite;
+}
+.meta-pulso { animation: meta-pulso 1.8s ease-out infinite; }
+.meta-trofeo { animation: meta-trofeo 0.9s cubic-bezier(0.2, 1.4, 0.4, 1) both; }
+.meta-aparece { animation: meta-aparece 0.45s ease-out both; }
+.meta-chispa { animation: meta-chispa 1.3s ease-out forwards; }
+@media (prefers-reduced-motion: reduce) {
+  .meta-brillo::after, .meta-pulso, .meta-trofeo, .meta-aparece, .meta-chispa { animation: none !important; }
+}
